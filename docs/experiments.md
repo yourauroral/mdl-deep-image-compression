@@ -2,7 +2,6 @@
 
 这里保留训练过程、诊断实验和影响后续设计的工程经验。
 正式比较使用单个 `best.pth`、关闭测试时增强（TTA）的 [teacher-forced 评测](../results/formal/README.md)。
-CC-MDLM 的待验证假设见[研究计划](../future.md)。
 
 ## 训练与历史对照
 
@@ -18,15 +17,17 @@ CC-MDLM 的待验证假设见[研究计划](../future.md)。
 | SWA 起始轮 / EMA 衰减 | 90 / 0.9995 | 170 / 0.9998 |
 | 末轮训练 bpd | 2.6294 | 2.5023 |
 | 训练期间最低验证 bpd | 2.9038（第 100 轮） | 2.8312（第 196 轮） |
-| 数据来源 | [配置](../configs/ccigpt_cifar10_s_rgb_ronly.yaml) · [CSV](../figures/training_curves_v1.csv) | [配置](../configs/ccigpt_cifar10_s_rgb_ronly_v2.yaml) · [CSV](../figures/training_curves_v2.csv) |
+| 训练配置 | [v1](../configs/ccigpt_cifar10_s_rgb_ronly.yaml) | [v2](../configs/ccigpt_cifar10_s_rgb_ronly_v2.yaml) |
 
 两版共用 R-only coarse 分支。v2 总计 82,949,441 个参数，同时调整了深宽、训练轮数和学习率计划。
 这些变化共同影响验证结果，单独估计网络深度的贡献还需要等预算对照。
 
 v2 的 CSV 有 198 条记录，缺少第 135、136 轮。训练曲线使用已有观测，空白验证值表示该行没有记录。
-[曲线图](../figures/CC-iGPT-R-only-training-curves.png) · [TeX 源文件](../figures/training_curves_v2.tex) · [绘图函数](../scripts/render_report_figures.py)
+训练曲线、原始 CSV 和 TeX 文件保存在本地 `figures/`。仓库历史中的提交 `3d3ee58` 保留了这些材料。
+例如，可以用 `git show 3d3ee58:figures/training_curves_v2.csv` 查看当时的数据。
+[绘图脚本](../scripts/render_report_figures.py)从本地 CSV 生成 v2 曲线。
 
-[历史集成对照](../figures/ensemble_compare.tex)记录了不同评测设置下的结果。
+历史集成对照表 `ensemble_compare.tex` 记录了不同评测设置下的结果。
 
 - v1 的最佳权重加水平翻转 TTA 为 2.9035 bpd。
 - v2 的 SWA（第 170–200 轮）为 2.8276 bpd，EMA 为 2.8301 bpd，均来自训练期间验证。
@@ -38,7 +39,7 @@ v2 的 CSV 有 198 条记录，缺少第 135、136 轮。训练曲线使用已�
 [训练配置](../configs/ccigpt_imagenet64_v1.yaml)沿用 v2 的网络深宽。分辨率翻倍后，fine 序列从 3,072 增至 12,288 个 token。
 每卡批大小降为 12，梯度累积 6 步，4 卡有效批大小为 288。
 
-[12 轮训练曲线](../figures/imagenet64_training_curves.tex)记录了末轮 train 3.4124、val 3.4810、EMA 3.4807、SWA 3.4811 bpd。
+12 轮训练曲线 `imagenet64_training_curves.tex` 记录了末轮 train 3.4124、val 3.4810、EMA 3.4807、SWA 3.4811 bpd。
 历史三成员集成加 TTA 为 3.4800 bpd。[正式单模型重评](../results/formal/imagenet64/teacher_forced.json)为 3.4812 bpd，覆盖 49,999 张验证图。
 
 ## 真实文件能否解码
@@ -68,7 +69,7 @@ CIFAR-10 的两个文件平均每图有 2,058 字节的容器开销。小图上�
 
 ## 未采用的方案
 
-- **DMoL 输出头**　2026 年 4–5 月做过六次尝试，依次排查初始化、尺度偏置、优化器、精度、通道耦合与像素坐标。
+- **DMoL 输出头**　做过六次尝试，依次排查初始化、尺度偏置、优化器、精度、通道耦合与像素坐标。
   最后一次对齐到 `[-1, 1]` 后，约 80M 参数的主网 fine CE 仍停在每个子像素 10 nat 以上。
   小模型上的数值检查未能预测大模型的训练表现。通道依赖重复建模和 sigmoid 饱和仍是待验证解释，后续实验沿用 256 类 softmax。
 - **其他早期探索**　MSPA、YCbCr 前端、logit soft-capping、Gaussian label smoothing、滑窗注意力和 MTP 头均未进入最终配置。
@@ -90,7 +91,7 @@ CIFAR-10 的两个文件平均每图有 2,058 字节的容器开销。小图上�
 
 前两行衡量提取特征时能否使用 coarse 条件。要估计该分支对预训练的因果影响，还需匹配预算重新训练。
 第三行改变了预训练数据和输入分辨率。ImageNet64 原生 1,000 类探针还需要带标签的数据与对应评测入口。
-更多实验设计见[表征分析](../theory.md)。
+线性表征与探针方法的相关文献见[阅读路线](reading.md)。
 
 [图像补全](../scripts/complete_image.py)同时使用整图缩略图和已保留的像素前缀。
 若要研究只凭上半图补全下半图，需要限制生成缩略图时可见的像素。

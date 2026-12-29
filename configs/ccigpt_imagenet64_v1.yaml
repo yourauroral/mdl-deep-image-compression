@@ -27,7 +27,7 @@ exp_name: "ccigpt_imagenet64_v1"
 #
 # 风险：seq_len=12288 在 fp32 attention 下 batch=12 仍可能 OOM；
 #       fallback: (a) batch 6 + accum 24 (b) activation_checkpointing 已开
-#       (c) 降 N 32→24 + d 448→384 起步 (d) sparse-attn（见 future.md 的高分辨率实验）
+#       (c) 降 N 32→24 + d 448→384 起步 (d) sparse-attn
 #
 
 model:
@@ -68,7 +68,7 @@ data:
 train:
   amp_dtype: "bf16"
   batch_size: 12                # 48 → 12 (seq ×4 → attention mem ×16)
-  grad_accum_steps: 6           # 4 GPU × bs12 × accum6 = effective 288 不变（2→4 卡升级，2026-05-28）
+  grad_accum_steps: 6           # 4 GPU × bs12 × accum6 = effective 288 不变（2→4 卡升级）
   lr: 3e-4
   eps: 1e-8
   epochs: 12                    # 200 → 12 (1.2s/step × 53k step/ep = 17.8h/ep；12ep ≈ 8.9 天)

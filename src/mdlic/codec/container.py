@@ -179,9 +179,6 @@ def in_memory_model_identity(
     model,
     model_type: str,
     device,
-    *,
-    schedule: Mapping[str, Any] | None = None,
-    codec_protocol: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a deterministic identity for tiny tests without checkpoint files."""
     import torch
@@ -206,8 +203,6 @@ def in_memory_model_identity(
         model_config=model_config,
         checkpoint_sha256=digest.hexdigest(),
         runtime=runtime_fingerprint(device),
-        schedule=schedule,
-        codec_protocol=codec_protocol,
     )
 
 

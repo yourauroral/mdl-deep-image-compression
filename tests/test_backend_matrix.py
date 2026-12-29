@@ -7,6 +7,24 @@ import mdlic.models.layers as layers
 from mdlic.models.layers import MultiHeadAttentionBlock, RotaryEmbedding, apply_rotary_emb
 
 
+@pytest.mark.parametrize("checkpointing", [False, True])
+def test_gpt_block_never_reads_future_tokens(checkpointing):
+    torch.manual_seed(31)
+    block = layers.GPTBlock(
+        8, 1, 16, dropout=0.0, activation_checkpointing=checkpointing,
+    ).train()
+    original = torch.randn(1, 4, 8, requires_grad=True)
+    changed = original.detach().clone()
+    changed[:, -1] += 3.0
+    positions = torch.arange(4)
+
+    output = block(original, position_ids=positions)
+    other = block(changed, position_ids=positions)
+    torch.testing.assert_close(output[:, :-1], other[:, :-1], atol=1e-6, rtol=0)
+    output[:, :-1].sum().backward()
+    assert torch.count_nonzero(original.grad[:, -1]) == 0
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
 def test_rope_cpu_fallback_preserves_attention_dtype(dtype):
     torch.manual_seed(1)

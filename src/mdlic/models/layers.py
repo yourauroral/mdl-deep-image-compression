@@ -251,7 +251,7 @@ class MultiHeadAttentionBlock(nn.Module):
                     使 RoPE 只编码像素间的空间关系。
                     None 时使用默认 0,1,2,...,seq_len-1。
                     Ref: PixelCNN++ [Salimans 2017] — 通道间条件依赖
-      is_causal: True 为原 AR 路径；False 为 masked 模型的双向注意力。
+      is_causal: 自回归模型使用因果注意力，底层算子测试也覆盖双向注意力。
     mask 由后端 (Triton flash_attn 或 F.scaled_dot_product_attention) 处理，
     本类不接受任意显式 attn_mask。
     """
@@ -336,22 +336,20 @@ class GPTBlock(nn.Module):
     # drop_path > 0 时 fused add+rmsnorm 无法在 norm 后插 drop，回退到分步路径
     self._use_fused_add_rmsnorm = (drop_path == 0.0)
 
-  def _attn_forward(self, x, position_ids=None, is_causal: bool = True):
+  def _attn_forward(self, x, position_ids=None):
     """Attention sublayer，可被 activation checkpoint 包裹。"""
-    return self.attn(
-        x, x, x, position_ids=position_ids, is_causal=is_causal,
-    )
+    return self.attn(x, x, x, position_ids=position_ids, is_causal=True)
 
-  def forward(self, x, position_ids=None, is_causal: bool = True):
+  def forward(self, x, position_ids=None):
     # OLMo 2 post-norm: x = x + DropPath(RMSNorm(sublayer(x)))
     if self.activation_checkpointing and self.training:
         # Selective activation checkpointing：只 checkpoint attention（显存瓶颈）
         # Ref: Chen et al., "Training Deep Nets with Sublinear Memory Cost,"
         #      arXiv:1604.06174, 2016.
-        attn_out = torch_checkpoint(self._attn_forward, x, position_ids, is_causal,
+        attn_out = torch_checkpoint(self._attn_forward, x, position_ids,
                                     use_reentrant=False)
     else:
-        attn_out = self._attn_forward(x, position_ids, is_causal)
+        attn_out = self._attn_forward(x, position_ids)
     if self._use_fused_add_rmsnorm and _USE_FUSED_ADD_RMSNORM and x.is_cuda:
         x = _fused_add_rms_norm(x, attn_out, self.norm1.weight, self.norm1.eps)
     else:

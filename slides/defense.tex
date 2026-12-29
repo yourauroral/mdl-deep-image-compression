@@ -22,30 +22,25 @@
 \setbeamercolor{progress bar}{fg=ours}
 \setbeamercolor{frametitle}{bg=ours}
 
-% ── 占位框宏（用户后续用 \includegraphics 替换）──
-% 用法: \figplaceholder{建议素材文件名}{宽}{高}
-\newcommand{\figplaceholder}[3]{%
-  \begin{center}
-  \begin{tikzpicture}
-    \draw[dashed, gray!55, line width=0.8pt]
-      (0,0) rectangle (#2,#3);
-    \node[align=center, gray!70] at (#2/2, #3/2)
-      {\small\textit{[ 此处插入图片 ]}\\[2pt]
-       \scriptsize\texttt{#1}};
-  \end{tikzpicture}
-  \end{center}
+% 图片只保存在本地。缺图时跳过纯图片页，保留对应的文字页。
+\newcommand{\IfFigureExists}[3]{%
+  \IfFileExists{../figures/#1}{#2}{\IfFileExists{#1}{#2}{#3}}%
 }
-
-% ── 回填位宏（AutoDL 跑出下游数字后替换；全文搜 \fillme 即可定位）──
-% 用法: \fillme{待填项说明}  → 渲染成醒目黄底「待填」标签
-\newcommand{\fillme}[1]{\colorbox{yellow!75}{\textcolor{black}{\scriptsize\textbf{[待填]} #1}}}
+\newcommand{\figureframe}[2]{%
+  \IfFigureExists{#2}{%
+    \begin{frame}{#1}
+      \centering
+      \includegraphics[width=0.95\linewidth,height=0.78\textheight,keepaspectratio]{#2}
+    \end{frame}
+  }{}%
+}
 
 % ── 标题信息（用户填空）──
 \title{基于 MDL 原则的深度图像压缩系统的设计与实现}
 \subtitle{CC-iGPT 双尺度条件式自回归压缩}
 \author{[ 姓名 ]}
 \institute{[ 学院 / 学校 ] \quad 指导教师: [ 导师姓名 ]}
-\date{2026 年 5 月 28 日}
+\date{}
 
 \begin{document}
 
@@ -86,10 +81,8 @@ p_\theta(x) \;=\; \prod_t p_\theta(x_t \mid x_{<t}),
 \begin{column}{0.48\textwidth}
 \textbf{为什么用神经 AR 做无损？}
 \begin{itemize}\setlength{\itemsep}{3pt}
-  \item 传统编解码器（PNG / WebP / FLIF）\\
-        手工设计上下文 + 熵编码，建模能力受限
-  \item 神经 AR：学习 $p_\theta(x)$ 逼近 Shannon 下界，\\
-        \textbf{CE loss 直接 = 码长}
+  \item 自回归网络用已解码的像素预测下一个子像素
+  \item 目标符号的概率越高，理想码长 $-\log_2 p_\theta(x_t\mid x_{<t})$ 越短
   \item 算术编码把 $p_\theta$ 转成真实 bitstream \\
         $\Rightarrow$ 严格无损、逐像素可还原
 \end{itemize}
@@ -121,8 +114,6 @@ p_\theta(x) \;=\; \prod_t p_\theta(x_t \mid x_{<t}),
 \begin{column}{0.50\textwidth}
 \textbf{国外}
 \begin{itemize}\setlength{\itemsep}{2.5pt}\small
-  \item \textbf{传统编解码器}：PNG / WebP / FLIF / JPEG-LS \\
-        {\scriptsize 手工上下文 $+$ 熵编码，建模能力受限}
   \item \textbf{神经 AR 密度}：PixelRNN/CNN (van den Oord 2016) \\
         $\to$ PixelCNN++ $\to$ PixelSNAIL $\to$ Sparse Transf. \\
         {\scriptsize 逐代刷新 bpd，纯生成、\alert{无数字下游}}
@@ -161,7 +152,21 @@ p_\theta(x) \;=\; \prod_t p_\theta(x_t \mid x_{<t}),
 % ============================== 3. 正式结果 ==============================
 \begin{frame}{CIFAR-10：正式评测}
 \begin{center}
-\includegraphics[width=0.92\linewidth]{baseline.png}
+\IfFigureExists{baseline.png}{%
+  \includegraphics[width=0.92\linewidth]{baseline.png}
+}{%
+  \begin{tabular}{lr}
+    \toprule
+    方法 & bpd $\downarrow$ \\
+    \midrule
+    PixelCNN++ & 2.92 \\
+    Image Transformer & 2.90 \\
+    PixelSNAIL & 2.85 \\
+    \textbf{CC-iGPT v2} & \textbf{2.8328} \\
+    Sparse Transformer & 2.80 \\
+    \bottomrule
+  \end{tabular}
+}
 \end{center}
 
 \vspace{-2mm}
@@ -194,11 +199,7 @@ PixelRNN & -- & 3.63 \\
 \end{frame}
 
 % ============================== 4. 模型架构总览（图） ==============================
-\begin{frame}{模型架构：CC-iGPT 双尺度条件 AR}
-\begin{center}
-\includegraphics[height=0.78\textheight,keepaspectratio]{cc-igpt_arch.png}
-\end{center}
-\end{frame}
+\figureframe{模型架构：CC-iGPT 双尺度条件 AR}{cc-igpt_arch.png}
 
 % ============================== 4b. 模型架构（文字） ==============================
 \begin{frame}{模型架构：双尺度分解与联合训练}
@@ -323,11 +324,7 @@ p(G \mid R), \quad p(B \mid R, G)
 \end{frame}
 
 % ============================== 7. Bit-exact ctx (图) ==============================
-\begin{frame}{Bit-exact ctx pipeline}
-\begin{center}
-\includegraphics[height=0.78\textheight,keepaspectratio]{bit-exact-ctx-pipeline.png}
-\end{center}
-\end{frame}
+\figureframe{Bit-exact ctx pipeline}{bit-exact-ctx-pipeline.png}
 
 % ============================== 7b. Bit-exact ctx (文字) ==============================
 \begin{frame}{Bit-exact ctx pipeline：可解码的条件注入}
@@ -348,11 +345,7 @@ $\to$ \texttt{re-tokenize} $\to$ \texttt{fine.token\_embed} $\to$ \texttt{AR shi
 \end{frame}
 
 % ============================== 7c. 编码/解码数据流程图 ==============================
-\begin{frame}{Codec 数据流：编码 / 解码对称性}
-\begin{center}
-\includegraphics[height=0.78\textheight,keepaspectratio]{CC-iGPT-codec-dataflow.png}
-\end{center}
-\end{frame}
+\figureframe{Codec 数据流：编码 / 解码对称性}{CC-iGPT-codec-dataflow.png}
 
 % ============================== 7d. Codec 文字说明 ==============================
 \begin{frame}{Codec 数据流：encoder / decoder 同管线}
@@ -422,7 +415,7 @@ ImageNet64 & 49,999 & \textbf{3.4812} & [3.4734, 3.4898] \\
 \begin{itemize}
   \item CPU 测试验证接口、fallback 与错误处理
   \item CUDA correctness 需逐 primitive 对齐 PyTorch forward/backward
-  \item H800 CUDA correctness 与 BF16 profiling 已完成；生产尺寸/双向 CC-MDLM profile 仍属于后续研究
+  \item H800 已完成 CUDA 正确性与 BF16 性能测试，实际训练尺寸的速度需单独测量
   \item RoPE$\to$FlashAttention 是组合 pipeline，不另计融合 primitive
 \end{itemize}
 \end{frame}
@@ -526,12 +519,7 @@ representation 血脉承 iGPT，density 血脉承 Sparse Transformer（纯生成
 \end{frame}
 
 % ============================== 下游 2 生成：图像补全 (图) ==============================
-\begin{frame}{下游 2 生成：图像补全（AR inpainting）}
-% 三联图：原图 | 已知上半(灰=待补) | AR 补全
-\begin{center}
-\includegraphics[width=0.95\linewidth,height=0.78\textheight,keepaspectratio]{下游任务图像补全.png}
-\end{center}
-\end{frame}
+\figureframe{下游 2 生成：图像补全（AR inpainting）}{下游任务图像补全.png}
 
 % ============================== 下游 2 生成：图像补全 (文字) ==============================
 \begin{frame}{下游 2 生成：补全方法与命题}
@@ -540,7 +528,7 @@ representation 血脉承 iGPT，density 血脉承 Sparse Transformer（纯生成
 \small
 \textbf{方法}
 \begin{itemize}\setlength{\itemsep}{2pt}
-  \item 给前 keep\_frac 比例的 raster token（$\approx$上半）
+  \item 提供整图缩略图和前 keep\_frac 比例的 raster token（$\approx$上半）
   \item AR 续采样补全下半（temperature $+$ top-$k$）
   \item 无 KV-cache，逐 token 完整 forward
 \end{itemize}
@@ -564,7 +552,7 @@ representation 血脉承 iGPT，density 血脉承 Sparse Transformer（纯生成
 \textbf{结果}
 \begin{itemize}\setlength{\itemsep}{2pt}
   \item 仅 CIFAR v2 实用（fine 3072 token）
-  \item 前端实时补全面板（见左图），可现场换图 / 调 keep\% / 温度
+  \item 前端实时补全面板可现场换图，调整保留比例与温度
 \end{itemize}
 \end{column}
 \end{columns}
@@ -594,7 +582,7 @@ representation 血脉承 iGPT，density 血脉承 Sparse Transformer（纯生成
 \small
 \textbf{Codec 证据边界}
 \begin{itemize}\setlength{\itemsep}{2pt}
-  \item CPU：算术 coder、MDLC v2 容器、grouped codec 与 tiny-model roundtrip 已由测试覆盖
+  \item CPU 测试覆盖算术编解码、MDLC v2 容器与小型双流模型的无损往返
   \item CIFAR-10 当前 identity-v2 manifest 已完成 2/2 GPU roundtrip；ImageNet64 已完成 1/1 GPU 子集 roundtrip
   \item teacher-forced NLL 不是当前 codec 的文件码长
 \end{itemize}

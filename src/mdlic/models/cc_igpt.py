@@ -47,7 +47,6 @@ class CCIGPT(nn.Module):
         coarse_in_channels: int = None,
         # DropPath 仅作用于 fine（v1 24 层 / v2 32 层），coarse 浅层 6 层不需要
         drop_path: float = 0.0,
-        _fine_model_cls=IGPT,
     ):
         super().__init__()
         if pool_factor <= 0 or image_size % pool_factor != 0:
@@ -82,12 +81,11 @@ class CCIGPT(nn.Module):
                            d_model=coarse_d_model, N=coarse_N,
                            h=coarse_h, d_ff=coarse_d_ff,
                            drop_path=0.0, **shared)
-        self.fine = _fine_model_cls(image_size=image_size,
-                                    in_channels=in_channels,
-                                    d_model=fine_d_model, N=fine_N,
-                                    h=fine_h, d_ff=fine_d_ff,
-                                    drop_path=drop_path,
-                                    **shared)
+        self.fine = IGPT(image_size=image_size,
+                         in_channels=in_channels,
+                         d_model=fine_d_model, N=fine_N,
+                         h=fine_h, d_ff=fine_d_ff,
+                         drop_path=drop_path, **shared)
 
         # 可学习注入强度 α，初始 1.0。允许模型自适应 ctx 贡献度，
         # 避免 ctx 过强压制 fine 自身的 token embed。
@@ -107,8 +105,8 @@ class CCIGPT(nn.Module):
             x_c = x_c[:, :self.coarse.in_channels]
         return x_c
 
-    def _compute_coarse_ctx_full(self, coarse_tokens: torch.Tensor) -> torch.Tensor:
-        """coarse token (B, N_c) -> unshifted fine context (B, T_fine, d_model).
+    def _compute_coarse_ctx(self, coarse_tokens: torch.Tensor) -> torch.Tensor:
+        """coarse token (B, N_c) -> AR fine context (B, T_fine - 1, d_model).
 
         Bit-exact 一致性约束：bitstream 只携带 coarse 量化 token，decoder 必须
         独立从 token 重建出与 encoder 相同的 fine 条件分布。因此本路径输入是
@@ -120,7 +118,7 @@ class CCIGPT(nn.Module):
           3. bilinear UP 到 fine 分辨率
           4. 用 fine encoder 的 tokenize 规则重新 tokenize：(*255).round().long()
           5. permute(0,2,3,1).reshape(B,-1) 排成 pixel-first，fine.token_embed 查表
-          6. 返回完整未移位 context；AR wrapper 再丢掉第一个位置，masked 路径保留全部
+          6. 跳过首 token 的条件，使 context 与自回归预测目标对齐
 
         强制 autocast(enabled=False)：encoder/decoder 必须在完全相同的 dtype 下
         跑此函数才能 bit-exact。bilinear interp + round + token_embed 在 bf16/fp16
@@ -151,13 +149,7 @@ class CCIGPT(nn.Module):
 
             x_up_tok = (x_up.clamp(0, 1) * 255).round().long()
             x_up_tok = x_up_tok.permute(0, 2, 3, 1).reshape(B, -1)
-            return self.fine.token_embed(x_up_tok)                # (B, T, d_model)
-
-    def _compute_coarse_ctx(self, coarse_tokens: torch.Tensor) -> torch.Tensor:
-        """Return the shifted context used by the original causal AR path."""
-        coarse_ctx = self._compute_coarse_ctx_full(coarse_tokens)
-        # AR NTP input/target are shifted by one. Masked models use the full context.
-        return coarse_ctx[:, 1:]
+            return self.fine.token_embed(x_up_tok)[:, 1:]
 
     def forward(self, x, z_loss_weight: float = 1e-4):
         """

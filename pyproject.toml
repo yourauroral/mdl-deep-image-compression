@@ -1,14 +1,15 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "mdl-deep-image-compression"
 version = "0.1.0"
-description = "RGB-bit-exact autoregressive image compression experiments based on MDL."
+description = "Lossless RGB image compression with coarse-conditioned autoregressive Transformers (CC-iGPT) and arithmetic coding."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
   { name = "ccc" },
 ]
@@ -17,20 +18,23 @@ dependencies = [
   "Pillow>=10",
   "PyYAML>=6",
   "tensorboard>=2.14",
-  "torch>=2.1",
-  "torchvision>=0.16",
+  "torch>=2.3",
+  "torchvision>=0.18",
   "tqdm>=4.66",
 ]
 
 [project.optional-dependencies]
 cuda = [
-  "triton>=2.1",
+  "triton>=2.3",
 ]
 demo = [
   "fastapi>=0.110",
   "matplotlib>=3.8",
   "python-multipart>=0.0.9",
   "uvicorn[standard]>=0.27",
+]
+figures = [
+  "matplotlib>=3.8",
 ]
 imagenet-prep = [
   "pyarrow>=14",

@@ -11,6 +11,8 @@ dist/
 *.egg-info/
 
 # Experiments / outputs (DO NOT COMMIT)
+/figure/
+/figures/
 experiments/
 outputs/
 checkpoints/
@@ -41,7 +43,12 @@ cv_template.tex
 *.docx
 *.pdf
 *.log
+
+# Local research notes
+/future.md
+/theory.md
 reading_plan.md
 plan.md
+
 # 论文草稿（local-only，markdown 草稿 → 复制到 Word）
 thesis/

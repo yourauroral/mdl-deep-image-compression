@@ -34,7 +34,6 @@ Expected tracked files:
 - `imagenet64/teacher_forced.json`
 - `imagenet64/sequential_roundtrip.json` only when actually run
 - `imagenet64/linear_probe_transfer_v3.csv`
-- `imagenet64/traditional_codecs_val_full.json` for the completed classical baseline run
 
 The `teacher_forced.json` manifest reports model NLL and never claims that its
 full test-set score came from arithmetic coding. An attached roundtrip manifest
@@ -92,25 +91,8 @@ The probe and ImageNet64 roundtrip manifests record execution commit `74f945`
 with a dirty worktree and a source fingerprint from before the later Triton
 small-head fallback commit. This is a provenance qualifier, not a claim that
 the measured values are invalid: the evaluated production configurations use
-`d_k=64`, so that fallback is not selected. The artifacts remain valid records
-of the stated protocol and runtime; a clean-current rerun is optional rather
-than a prerequisite for the CC-MDLM transition.
-
-Traditional PNG/WebP baselines are separate from the model manifests. The
-completed ImageNet64 validation-set run (49,999 images, AutoDL, 2026-08-06)
-reports:
-
-| Codec | Samples | Complete-file bpd | Per-image std |
-|---|---:|---:|---:|
-| PNG (`optimize=True`) | 49,999 | **5.7063** | 0.9151 |
-| WebP (`lossless=True`) | 49,999 | **4.6365** | 0.9448 |
-
-The manifest is
-[`imagenet64/traditional_codecs_val_full.json`](imagenet64/traditional_codecs_val_full.json).
-The denominator is `H*W*C` and encoded file headers are included. Runtime
-versions are Pillow 10.3.0, zlib 1.2.13, and libwebp 1.3.2. These complete-file rates must not be conflated
-with the CC-iGPT teacher-forced ideal-model NLL, which is not a measured
-arithmetic payload or complete-file rate.
+`d_k=64`, so that fallback is not selected. The artifacts record the protocol
+and runtime used for those evaluations.
 
 The H800 profiling artifacts are [`profiling/h800_forward_roofline.txt`](profiling/h800_forward_roofline.txt)
 and [`profiling/h800_backward.txt`](profiling/h800_backward.txt). They use
@@ -119,7 +101,7 @@ repeats after 10 warmups. The forward arithmetic mean is 10.38x and the
 forward+backward arithmetic mean is 3.93x, but these are unweighted per-kernel
 means rather than end-to-end training speedups. Fused CE+z-loss is the largest
 gain (62.77x forward, 8.18x backward); the RoPE-to-FlashAttention pipeline is
-2.71x/1.44x. The diagnostic harness profiles causal attention and does not
-replace a production-shape or bidirectional CC-MDLM benchmark. `fused_linear_ce`
+2.71x/1.44x. The harness profiles causal attention at diagnostic shapes.
+Production-shape performance requires separate measurement. `fused_linear_ce`
 is retained as a negative control: its backward speedup is 0.88x and peak
 memory is 110% higher, so it remains outside the training stack.

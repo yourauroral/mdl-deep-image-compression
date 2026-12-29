@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-评测脚本 — 加载训练好的 checkpoint，计算 CIFAR test set bits/dim (bpd)，
-并与传统方法（PNG/WebP）和学术 baseline 对比。
+加载训练好的 checkpoint，在 CIFAR 测试集或 ImageNet64 验证集上计算
+bits/dim (bpd)，并列出可用的神经网络基线。
 
 术语: 本仓库主指标为 **bpd (bits per dimension/sub-pixel)**，与 iGPT /
 PixelCNN++ / Sparse Transformer 等基线原文口径一致；
@@ -10,8 +10,7 @@ PixelCNN++ / Sparse Transformer 等基线原文口径一致；
 功能:
   1. 单模型评测: --checkpoint best.pth
   2. SWA checkpoint 对比: --swa (同时评测 best.pth 和 swa.pth)
-  3. 传统方法对比: --traditional (PNG/WebP lossless bpd)
-  4. TTA hflip: --tta_hflip（诊断分数；当前 codec 未实现该协议）
+  3. TTA hflip: --tta_hflip（诊断分数；当前 codec 未实现该协议）
 
 输出 Markdown 格式的对比表格，可直接粘贴到论文中。
 
@@ -59,7 +58,6 @@ from mdlic.codec.verification import load_verified_roundtrip
 from mdlic.provenance import git_metadata, runtime_metadata, sha256_file
 from mdlic.rate import dual_stream_bpd, ideal_stream_bits, single_stream_bpd
 from mdlic.model_factory import load_inference_model
-from mdlic.traditional_codecs import codec_metadata, encode_rgb_array, get_codec_spec
 from mdlic.utils import load_config, resolve_amp_dtype
 
 
@@ -427,7 +425,6 @@ def _write_result_manifest(
     summary: dict,
     extras: dict,
     device,
-    traditional_codecs: dict | None = None,
 ) -> None:
     """Write a reproducible evaluation record for a single or ensemble run."""
     if dataset_metadata.get("name") != dataset_name:
@@ -571,8 +568,6 @@ def _write_result_manifest(
         "runtime": runtime_metadata(device),
         "per_image": extras.get("per_image_records", []),
     }
-    if traditional_codecs:
-        payload["traditional_codecs"] = traditional_codecs
 
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp_path = f"{path}.tmp.{os.getpid()}"
@@ -605,81 +600,14 @@ def _current_codec_protocol_support(
     return True, "current codec implements single-checkpoint raster AR without TTA"
 
 
-def compute_traditional_bpd(dataset, method="png", *, return_details=False):
-    """
-    计算传统无损压缩方法在数据集上的 bits/dim (bpd)。
-
-    将每张图片编码为内存中的 PNG/WebP 字节流，
-    bpd = 压缩后字节 × 8 / 子像素总数 (= H × W × C)。
-
-    PNG 显式使用 ``optimize=True``，WebP 显式使用 ``lossless=True``。
-    Pillow 和底层 zlib/libwebp 版本会进入 details/manifest。若除以 H·W，
-    得到的是真 bits-per-pixel（bpd × 3），不是本项目使用的 bits/dim。
-
-    参数:
-      dataset: torchvision dataset（返回 (tensor, label)）
-      method: "png" 或 "webp"
-
-    返回:
-      bpd_mean: float
-      bpd_std:  float
-    """
-    spec = get_codec_spec(method)
-    if len(dataset) == 0:
-        raise ValueError("cannot evaluate a traditional codec on an empty dataset")
-    bpd_list = []
-    compressed_bytes_total = 0
-    for i in _progress(range(len(dataset)), f"traditional/{spec.method}"):
-        img_tensor, _ = dataset[i]
-        # tensor (C, H, W) [0,1] → PIL Image
-        img_np = (img_tensor.permute(1, 2, 0).numpy() * 255).round() \
-            .clip(0, 255).astype(np.uint8)
-        compressed_bytes = len(encode_rgb_array(img_np, spec.method))
-        compressed_bytes_total += compressed_bytes
-
-        # bpd = 压缩字节 × 8 / 总子像素数 (H·W·C)
-        C, H, W = img_tensor.shape
-        total_dims = H * W * C
-        bpd = (compressed_bytes * 8) / total_dims
-        bpd_list.append(bpd)
-
-    values = np.asarray(bpd_list, dtype=np.float64)
-    details = {
-        **codec_metadata(spec.method),
-        "dataset_size": len(dataset),
-        "mean_bpd": float(values.mean()),
-        "std_per_image": float(values.std(ddof=1)) if len(values) > 1 else 0.0,
-        "compressed_bytes_total": compressed_bytes_total,
-        "denominator": "H*W*C per image",
-    }
-    if return_details:
-        return details
-    return details["mean_bpd"], details["std_per_image"]
-
-
-def print_results_table(dataset_name, model_bpd, model_std,
-                         traditional_results=None,
-                         model_label="iGPT (Ours)"):
-    """
-    打印 Markdown 格式的结果表格。
-
-    参数:
-      dataset_name: str — "cifar10" / "cifar100"
-      model_bpd: float — 本文模型 bits/dim
-      model_std: float — bits/dim 标准差
-      traditional_results: dict[str, (float, float)] — 传统方法 {name: (bpd, std)}
-    """
+def print_results_table(dataset_name, model_bpd, model_std, *, model_label="iGPT (Ours)"):
+    """Print model bpd and any published neural baselines for the dataset."""
     print(f"\n{'='*60}")
     print(f"  评测结果 — {dataset_name.upper()}")
     print(f"{'='*60}\n")
 
     print("| 方法 | bits/dim ↓ | 备注 |")
     print("|------|-----------|------|")
-
-    # 传统方法
-    if traditional_results:
-        for name, (bpd, std) in traditional_results.items():
-            print(f"| {name} | {bpd:.2f} ± {std:.2f} | 无损压缩 |")
 
     # 学术 baseline
     for name, bpd in ACADEMIC_BASELINES.get(dataset_name, []):
@@ -772,25 +700,7 @@ def cmd_evaluate(args, config, device):
             print(f"  CE_{stream} = {ce:.4f}  → bpd_share = {share:.4f} ({100*share/bpd_mean:.1f}%)")
         print(f"  ctx_alpha = {extras['ctx_alpha']:.4f}")
 
-    traditional_results = None
-    traditional_manifest = None
-    if args.traditional and not args.ensemble:
-        print("\n计算传统方法 bits/dim...")
-        traditional_results, traditional_manifest = {}, {}
-        for method in ("png", "webp"):
-            try:
-                details = compute_traditional_bpd(test_dataset, method=method, return_details=True)
-            except Exception as exc:
-                if method != "webp":
-                    raise
-                print(f"  WebP: 跳过 ({exc})")
-                continue
-            mean, std = details["mean_bpd"], details["std_per_image"]
-            traditional_results[details["display_name"]] = (mean, std)
-            traditional_manifest[method] = details
-            print(f"  {details['display_name']}: {mean:.4f} ± {std:.4f}")
-
-    print_results_table(dataset_name, bpd_mean, bpd_std, traditional_results, model_label=label)
+    print_results_table(dataset_name, bpd_mean, bpd_std, model_label=label)
     if args.result_json:
         _write_result_manifest(
             args.result_json,
@@ -808,7 +718,6 @@ def cmd_evaluate(args, config, device):
             summary=summary,
             extras=extras,
             device=device,
-            traditional_codecs=traditional_manifest,
         )
 
 
@@ -880,8 +789,6 @@ experiments/ccigpt_cifar10_s_rgb_ronly_v2/checkpoints/ema.pth \\
     parser.add_argument('--ensemble', type=str, default=None,
                         help='多 ckpt probability-mixture ensemble，逗号分隔 ckpt 路径列表 '
                              '（与 --checkpoint 互斥；至少 2 个 ckpt）')
-    parser.add_argument('--traditional', action='store_true',
-                        help='同时计算 PNG/WebP 传统方法 bits/dim')
     parser.add_argument('--swa', action='store_true',
                         help='同时评测 SWA checkpoint（swa.pth vs best.pth）')
     parser.add_argument('--tta_hflip', action='store_true',

@@ -20,7 +20,7 @@ exp_name: "ccigpt_cifar10_s_rgb_ronly_v2"
 # 其他字段 (lr/wd/dropout/drop_path/hflip/RandomCrop/clip/z_loss/coarse_*) 严格
 # 对齐 v1，控制变量。
 #
-# v1 历史结果（见 figures/training_curves_v1.csv 和 figures/ensemble_compare.tex）
+# v1 历史结果（训练曲线与集成对照的来源见 docs/experiments.md）
 #   第 100 轮 train 为 2.6294 bpd，val 为 2.9038 bpd（单次前向，无 TTA，历轮最低）。
 #   best checkpoint 加水平翻转 TTA 后为 2.9035 bpd，仅作历史诊断参考。
 #

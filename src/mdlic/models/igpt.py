@@ -9,7 +9,7 @@ from ..rate import single_stream_bpd
 
 
 def _categorical_ce_zloss(logits, target_tokens, z_loss_weight: float):
-  """Shared 256-way CE/z-loss implementation for causal and masked paths."""
+  """Compute next-token cross-entropy and optional z-loss."""
   z_w = float(z_loss_weight)
   vocab_size = logits.shape[-1]
   if fused_cross_entropy_zloss is not None and logits.is_cuda and z_w > 0:

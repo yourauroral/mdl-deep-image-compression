@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render tracked report figures from versioned JSON and CSV inputs."""
+"""Render the baseline chart and, when available, the local training curve."""
 
 from __future__ import annotations
 
@@ -149,8 +149,12 @@ def render_cifar_training_curve() -> None:
 
 
 def main() -> None:
+    FIGURES.mkdir(parents=True, exist_ok=True)
     render_cifar_baselines()
-    render_cifar_training_curve()
+    if (FIGURES / "training_curves_v2.csv").is_file():
+        render_cifar_training_curve()
+    else:
+        print("Skipping training curve: figures/training_curves_v2.csv is absent.")
 
 
 if __name__ == "__main__":
