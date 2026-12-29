@@ -1,0 +1,641 @@
+% =============================================================
+%  CC-iGPT v2 答辩 beamer
+%  编译: xelatex defense.tex (双编译保 TOC/目录正确)
+%  Overleaf: 上传本单文件，编译器选 XeLaTeX 即可
+% =============================================================
+\documentclass[10pt,aspectratio=169]{beamer}
+\usetheme{metropolis}
+
+\usepackage[UTF8]{ctex}      % Overleaf 自带，中英混排
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds}
+\usepackage{graphicx}
+\graphicspath{{../figures/}{./}}
+
+% ── 配色（与 demo 一致）──
+\definecolor{ours}{HTML}{6C8CFF}
+\definecolor{accent}{HTML}{FF9800}
+\definecolor{muted}{HTML}{8B8FA3}
+\setbeamercolor{alerted text}{fg=accent}
+\setbeamercolor{progress bar}{fg=ours}
+\setbeamercolor{frametitle}{bg=ours}
+
+% 图片只保存在本地。缺图时跳过纯图片页，保留对应的文字页。
+\newcommand{\IfFigureExists}[3]{%
+  \IfFileExists{../figures/#1}{#2}{\IfFileExists{#1}{#2}{#3}}%
+}
+\newcommand{\figureframe}[2]{%
+  \IfFigureExists{#2}{%
+    \begin{frame}{#1}
+      \centering
+      \includegraphics[width=0.95\linewidth,height=0.78\textheight,keepaspectratio]{#2}
+    \end{frame}
+  }{}%
+}
+
+% ── 标题信息（用户填空）──
+\title{基于 MDL 原则的深度图像压缩系统的设计与实现}
+\subtitle{CC-iGPT 双尺度条件式自回归压缩}
+\author{[ 姓名 ]}
+\institute{[ 学院 / 学校 ] \quad 指导教师: [ 导师姓名 ]}
+\date{}
+
+\begin{document}
+
+% ============================== 1. 封面 ==============================
+\maketitle
+
+% ============================== 2. 命题 ==============================
+\begin{frame}{命题：压缩即智能}
+\textbf{Shannon (1948)} \;源编码定理：随机序列的最优编码长度下界为其负对数似然
+\[
+L^{\star}(x) \;=\; -\log_2 p(x) \quad \text{(bits)}.
+\]
+
+\textbf{MDL (Rissanen 1978)} \;给定模型族 $\mathcal{M}$，最优模型最小化「编码模型 + 编码数据」的总长度。
+\[
+\mathrm{MDL}(\theta, \mathcal{D}) \;=\; \underbrace{L(\theta)}_{\text{模型描述}} \;+\; \underbrace{L(\mathcal{D}\mid\theta)}_{\text{数据在模型下的描述}}
+\]
+
+\medskip
+\textbf{对于图像 $x \in \{0,\dots,255\}^{H\times W\times C}$}，神经自回归把概率分解为
+\[
+p_\theta(x) \;=\; \prod_t p_\theta(x_t \mid x_{<t}),
+\qquad
+\text{\alert{bpd} } = \frac{-\log_2 p_\theta(x)}{H W C}.
+\]
+
+\medskip
+\begin{itemize}
+  \item teacher-forced CE 覆盖 $T-1$ 个预测；完整 stream 另计首 token 先验
+  \item 当前 bpd 是预共享模型下的 $L(x\mid\theta)$，不包含 $L(\theta)$
+  \item 全程 \textbf{RGB-bit-exact} 域，不经色彩前端，与主流基线同域可比
+\end{itemize}
+\end{frame}
+
+% ============================== 2b. 研究背景 ==============================
+\begin{frame}{研究背景：神经无损压缩的两条血脉}
+\begin{columns}[T]
+\begin{column}{0.48\textwidth}
+\textbf{为什么用神经 AR 做无损？}
+\begin{itemize}\setlength{\itemsep}{3pt}
+  \item 自回归网络用已解码的像素预测下一个子像素
+  \item 目标符号的概率越高，理想码长 $-\log_2 p_\theta(x_t\mid x_{<t})$ 越短
+  \item 算术编码把 $p_\theta$ 转成真实 bitstream \\
+        $\Rightarrow$ 严格无损、逐像素可还原
+\end{itemize}
+\end{column}
+\begin{column}{0.50\textwidth}
+\textbf{现有工作的两条血脉与缺口}
+\begin{itemize}\setlength{\itemsep}{3pt}
+  \item \textbf{密度血脉}：PixelCNN++ $\to$ PixelSNAIL \\
+        $\to$ Image Transf. $\to$ Sparse Transf. (Child 2019) \\
+        {\scriptsize 追 SOTA bpd，纯生成、\alert{无数字下游}}
+  \item \textbf{表征血脉}：iGPT (Chen 2020) \\
+        {\scriptsize AR 预训练做表征，\alert{不报 SOTA bpd}}
+  \item \alert{\textbf{本工作}}：用 \textbf{MDL} 统一两者 \\
+        {\scriptsize RGB-bit-exact 双尺度压缩（追 bpd）\\
+         $+$ 下游主线（验证表征 / 生成 / 真实可解性）}
+\end{itemize}
+\end{column}
+\end{columns}
+
+\vfill
+\centering\small
+\color{muted}
+回应导师反馈「下游不清晰」 $\Rightarrow$ \color{ours}\textbf{§5：分别测量条件码长与表征可提取性}
+\end{frame}
+
+% ============================== 2c. 国内外研究现状 ==============================
+\begin{frame}{研究现状：国内外进展与缺口}
+\begin{columns}[T]
+\begin{column}{0.50\textwidth}
+\textbf{国外}
+\begin{itemize}\setlength{\itemsep}{2.5pt}\small
+  \item \textbf{神经 AR 密度}：PixelRNN/CNN (van den Oord 2016) \\
+        $\to$ PixelCNN++ $\to$ PixelSNAIL $\to$ Sparse Transf. \\
+        {\scriptsize 逐代刷新 bpd，纯生成、\alert{无数字下游}}
+  \item \textbf{Flow 无损}：L3C (Mentzer 2019)、IDF (Hoogeboom 2019) \\
+        {\scriptsize 可逆映射 $+$ 精确似然，但建模容量受可逆约束}
+  \item \textbf{AR 表征}：iGPT (Chen 2020) \\
+        {\scriptsize 像素 AR 预训练做表征，\alert{放弃 SOTA bpd}}
+\end{itemize}
+\end{column}
+\begin{column}{0.48\textwidth}
+\textbf{国内}
+\begin{itemize}\setlength{\itemsep}{2.5pt}\small
+  \item \textbf{华为诺亚方舟}：iVPF (CVPR 2021)、\\
+        iFlow (NeurIPS 2021) \\
+        {\scriptsize 数值可逆 flow，解决 flow 无损的精度 $+$ 编码效率}
+  \item \textbf{学习式压缩（以有损为主）}：中科大、\\
+        南京大学等团队端到端图像压缩 \\
+        {\scriptsize 优化 rate--distortion，\alert{非 bit-exact 无损}}
+  \item {\scriptsize 国内像素级 \textbf{无损} AR 路线相对稀疏，\\
+        多走 flow / 有损方向}
+\end{itemize}
+
+\medskip
+\textbf{共同缺口}
+\begin{itemize}\setlength{\itemsep}{2.5pt}\small
+  \item 密度血脉追 bpd 但\alert{无下游数字}；表征血脉做下游但\alert{弃 bpd}
+\end{itemize}
+\end{column}
+\end{columns}
+
+\vfill
+\centering\small\color{muted}
+本工作定位 $\Rightarrow$ \color{ours}\textbf{RGB-bit-exact 像素 AR（条件码长）$+$ 表征可提取性分析；二者关系由实验检验}
+\end{frame}
+
+% ============================== 3. 正式结果 ==============================
+\begin{frame}{CIFAR-10：正式评测}
+\begin{center}
+\IfFigureExists{baseline.png}{%
+  \includegraphics[width=0.92\linewidth]{baseline.png}
+}{%
+  \begin{tabular}{lr}
+    \toprule
+    方法 & bpd $\downarrow$ \\
+    \midrule
+    PixelCNN++ & 2.92 \\
+    Image Transformer & 2.90 \\
+    PixelSNAIL & 2.85 \\
+    \textbf{CC-iGPT v2} & \textbf{2.8328} \\
+    Sparse Transformer & 2.80 \\
+    \bottomrule
+  \end{tabular}
+}
+\end{center}
+
+\vspace{-2mm}
+\centering
+\small
+\textbf{正式 single checkpoint / no-TTA}: \textcolor{ours}{\textbf{2.8328}} bpd
+(10,000 张，teacher-forced，bootstrap 95\% CI [2.8201, 2.8456])
+
+\smallskip
+{\scriptsize 2.8328 是正式单模型 teacher-forced NLL，不等同于完整 arithmetic file bpd；CIFAR-10 另有 2 张 pixel-exact sequential roundtrip。}
+\end{frame}
+
+% ============================== 3b. ImageNet64 第二轨道（正式评测） ==============================
+\begin{frame}{第二轨道：ImageNet 64$\times$64（正式评测）}
+\centering
+\begin{tabular}{lcc}
+\toprule
+方法 & 参数量 & bpd $\downarrow$ \\
+\midrule
+Sparse Transformer & 152M & 3.44 \\
+SPN & -- & 3.52 \\
+Gated PixelCNN & -- & 3.57 \\
+PixelRNN & -- & 3.63 \\
+\textbf{CC-iGPT 正式单模型} & 82.95M & \textbf{3.4812} \\
+\bottomrule
+\end{tabular}
+
+\medskip
+{\small 3.4812 是 49,999 张上的 single best/no-TTA teacher-forced 结果，schema v5 manifest 已记录数据 hash；另有独立 1 张图 pixel-exact roundtrip，全量逐 token codec 不属于本项目必做项。}
+\end{frame}
+
+% ============================== 4. 模型架构总览（图） ==============================
+\figureframe{模型架构：CC-iGPT 双尺度条件 AR}{cc-igpt_arch.png}
+
+% ============================== 4b. 模型架构（文字） ==============================
+\begin{frame}{模型架构：双尺度分解与联合训练}
+\begin{columns}[T]
+\begin{column}{0.48\textwidth}
+\textbf{双尺度分解}
+\begin{itemize}
+  \item \textbf{Coarse}: DOWN $8{\times}8$ R-only \\
+        $\Rightarrow$ 64 token, $\sim$2\% 预算
+  \item \textbf{Fine}: $32{\times}32{\times}3$ sub-pixel AR \\
+        $\Rightarrow$ 3072 token
+\end{itemize}
+
+\bigskip
+\textbf{端到端联合训练}
+\[
+\mathcal{L} = \mathcal{L}_{\text{coarse}} + \mathcal{L}_{\text{fine}}
+\]
+训练按两流平均 CE 等权；它不等于真实码长加权
+\end{column}
+\begin{column}{0.50\textwidth}
+\textbf{联合 bits/dim}
+\[
+\mathrm{bpd}_{\text{total}} \;=\; \frac{8+\mathrm{CE}_c(N_c-1)/\ln2+8+\mathrm{CE}_f(N_f-1)/\ln2}{N_f}
+\]
+
+\medskip
+其中 $N_c = 64$ (coarse 8$\times$8 R), $N_f = 3072$ ($32{\times}32{\times}3$)。
+
+\medskip
+\textbf{正式 teacher-forced 分解}
+\begin{itemize}
+  \item $\mathrm{CE}_c = 4.3306$ \quad bpd 占比 \alert{4.6\%}
+  \item $\mathrm{CE}_f = 1.8717$ \quad bpd 占比 \alert{95.4\%}
+  \item 精确 bpd 必须由原始逐图结果按上式重算
+\end{itemize}
+\end{column}
+\end{columns}
+\end{frame}
+
+% ============================== 5. Coarse pipeline ==============================
+\begin{frame}{Coarse 分支：模块组成与产出}
+\begin{columns}[T]
+\begin{column}{0.48\textwidth}
+\textbf{下采样}
+\begin{itemize}
+  \item \texttt{F.adaptive\_avg\_pool2d(x, 8)} \\
+        float 域 $32 \to 8$
+  \item 取 R 通道 $\Rightarrow$ $8{\times}8{\times}1 = 64$ token
+\end{itemize}
+
+\bigskip
+\textbf{Coarse iGPT（浅层）}
+\begin{itemize}
+  \item $d_{\text{model}} = 256$, $N = 6$ 层
+  \item 标准 NTP 训练
+  \item Weight Tying, RoPE, QK-Norm
+\end{itemize}
+\end{column}
+\begin{column}{0.50\textwidth}
+\textbf{产出与定位}
+\begin{itemize}
+  \item $\mathrm{CE}_c = \alert{4.3302}$ \\
+        $\Rightarrow$ 直接进 bitstream
+  \item bpd 占比仅 \alert{4.6\%}（$\sim$2\% 预算）
+  \item 量化 token 作为 \textbf{ctx 桥梁} \\
+        交给 fine 分支条件化
+\end{itemize}
+
+\bigskip
+\textbf{设计动机}
+\begin{itemize}
+  \item 用极少 bit 编码全局轮廓
+  \item 让 fine 端聚焦高频细节
+  \item 类比 Laplacian Pyramid (1983)
+\end{itemize}
+\end{column}
+\end{columns}
+\end{frame}
+
+% ============================== 6. Fine pipeline ==============================
+\begin{frame}{Fine 分支：Ctx 注入与子像素 AR}
+\begin{columns}[T]
+\begin{column}{0.48\textwidth}
+\textbf{Ctx 注入}
+\begin{itemize}
+  \item coarse 量化 token \\
+        $\to$ bit-exact ctx
+  \item $\alpha \cdot \mathrm{ctx}$ \emph{additive} 入口
+  \item $\alpha = \alert{0.1009}$（实测）\\
+        \scriptsize 模型自适应注入强度
+\end{itemize}
+
+\bigskip
+\textbf{Fine iGPT（深窄）}
+\begin{itemize}
+  \item $d_{\text{model}} = 448$, $N = 32$ 层 \\
+        (fine \textbf{78.14\,M}；全模型 \textbf{82.95\,M})
+  \item Flash Attn v2, SwiGLU, \\
+        RoPE, RMSNorm (post-norm)
+\end{itemize}
+\end{column}
+\begin{column}{0.50\textwidth}
+\textbf{子像素 AR 序列}
+\[
+[R_0,\, G_0,\, B_0,\; R_1,\, G_1,\, B_1,\; \dots]
+\]
+Causal mask 自然实现
+\[
+p(G \mid R), \quad p(B \mid R, G)
+\]
+通道间条件依赖无需额外参数。
+
+\bigskip
+\textbf{产出}
+\begin{itemize}
+  \item $\mathrm{CE}_f = \alert{1.8711}$
+  \item bpd 占比 \alert{95.4\%}（主压缩主体）
+\end{itemize}
+\end{column}
+\end{columns}
+\end{frame}
+
+% ============================== 7. Bit-exact ctx (图) ==============================
+\figureframe{Bit-exact ctx pipeline}{bit-exact-ctx-pipeline.png}
+
+% ============================== 7b. Bit-exact ctx (文字) ==============================
+\begin{frame}{Bit-exact ctx pipeline：可解码的条件注入}
+\textbf{Pipeline}
+\begin{center}
+\small
+\texttt{coarse 量化 token} $\to$ \texttt{/255 反量化} $\to$ \texttt{bilinear UP $32{\times}32$}
+$\to$ \texttt{re-tokenize} $\to$ \texttt{fine.token\_embed} $\to$ \texttt{AR shift [:, 1:]} $\to$ $\alpha\cdot$\texttt{ctx}
+\end{center}
+
+\medskip
+\begin{itemize}
+  \item \textbf{Encoder / decoder 共用同一函数} —— bitstream 真实可解，不是「训练时 oracle」
+  \item \textbf{整条 ctx 通路仅引入 1 个标量参数 $\alpha$} —— 不引入额外条件编码网络
+  \item 复用 \texttt{fine.token\_embed} 完成 ctx 编码 —— 与下游 token 共享语义空间
+  \item AR shift \texttt{[:, 1:]} —— ctx[i] 对应 fine 被预测位置 $i$（PixelCNN++ conditional 标准语义）
+\end{itemize}
+\end{frame}
+
+% ============================== 7c. 编码/解码数据流程图 ==============================
+\figureframe{Codec 数据流：编码 / 解码对称性}{CC-iGPT-codec-dataflow.png}
+
+% ============================== 7d. Codec 文字说明 ==============================
+\begin{frame}{Codec 数据流：encoder / decoder 同管线}
+\begin{columns}[T]
+\begin{column}{0.48\textwidth}
+\textbf{Encoder（压缩端）}
+\begin{enumerate}
+  \item DOWN: $x \to x_c$ (R 8$\times$8)
+  \item Coarse iGPT $\to$ 概率 $p_c$ \\
+        $\Rightarrow$ 算术编码进 bitstream
+  \item $x_c$ $\to$ \textbf{ctx pipeline}
+  \item Fine iGPT(\,$x_f$ \,$|$ $\alpha\cdot$ctx) \\
+        $\Rightarrow$ 概率 $p_f$ \\
+        $\Rightarrow$ 算术编码进 bitstream
+\end{enumerate}
+\end{column}
+\begin{column}{0.50\textwidth}
+\textbf{Decoder（解压端）}
+\begin{enumerate}
+  \item 算术解码 coarse token $\hat{x}_c$
+  \item $\hat{x}_c$ $\to$ \textbf{同一 ctx pipeline} \\
+        {\scriptsize（bit-exact，与 encoder 完全一致）}
+  \item Fine iGPT(\,$\cdot$ $|$ $\alpha\cdot$ctx) \\
+        逐 token AR 解码 $\hat{x}_f$
+  \item 还原 RGB $\hat{x} = x$
+\end{enumerate}
+
+\bigskip
+\centering
+\alert{\textbf{无损 \quad bit-exact \quad 真实可解}}
+\end{column}
+\end{columns}
+\end{frame}
+
+% ============================== 8. 正式评测范围 ==============================
+\begin{frame}{正式评测：统一协议与结果边界}
+\centering
+\begin{tabular}{lccc}
+\toprule
+数据集 & 样本数 & teacher-forced bpd & 95\% bootstrap CI \\
+\midrule
+CIFAR-10 & 10,000 & \textbf{2.8328} & [2.8201, 2.8456] \\
+ImageNet64 & 49,999 & \textbf{3.4812} & [3.4734, 3.4898] \\
+\bottomrule
+\end{tabular}
+
+\bigskip
+\begin{itemize}\setlength{\itemsep}{4pt}
+  \item 单一 `best.pth`、no-TTA、fp32 logits + fp64 softmax
+  \item CIFAR-10 2 张、ImageNet64 1 张真实 sequential codec 均 pixel-exact
+  \item 全量 ImageNet64 sequential codec 不作为本项目必做项；正式 bpd 不称为完整文件码率
+\end{itemize}
+\end{frame}
+
+% ============================== 9. Triton Kernel (图) ==============================
+\begin{frame}{工程：Triton primitive —— profiling 状态}
+\begin{block}{H800 BF16 诊断 profile}
+修正后的 harness 已在 H800 重跑：forward 逐 kernel 平均加速 10.38x，forward+backward 平均 3.93x；fused CE+z-loss 为 62.77x/8.18x，RoPE→FlashAttention 为 2.71x/1.44x。
+\end{block}
+\medskip
+\centering
+这些是 `B=64,T=3072,d_model=128,d_ff=384,h=4` 下的非加权逐 kernel 均值，不是端到端训练 speedup；输入 shape、warmup/repeat、峰值显存与软硬件环境已记录在 profiling 输出。
+\end{frame}
+
+% ============================== 9a. Triton Kernel 显存 (图) ==============================
+\begin{frame}{工程：Triton Kernel —— 验证边界}
+\begin{itemize}
+  \item CPU 测试验证接口、fallback 与错误处理
+  \item CUDA correctness 需逐 primitive 对齐 PyTorch forward/backward
+  \item H800 已完成 CUDA 正确性与 BF16 性能测试，实际训练尺寸的速度需单独测量
+  \item RoPE$\to$FlashAttention 是组合 pipeline，不另计融合 primitive
+\end{itemize}
+\end{frame}
+
+% ============================== 9b. Triton Kernel (文字) ==============================
+\begin{frame}{工程：Kernel 清单与反面案例}
+\begin{columns}[T]
+\begin{column}{0.50\textwidth}
+\textbf{6 类 primitive 进入训练栈}
+\begin{itemize}\setlength{\itemsep}{2pt}
+  \item Flash Attention v2 ($\sim$960 行)
+  \item Fused CE + z-loss
+  \item Fused RMSNorm
+  \item Fused Add + RMSNorm
+  \item Fused SwiGLU
+  \item Fused RoPE
+  \item RoPE $\to$ FlashAttention pipeline（组合前两项，不另计 primitive）
+\end{itemize}
+\end{column}
+\begin{column}{0.48\textwidth}
+\textbf{1 个反面案例}
+\begin{itemize}
+  \item \texttt{fused\_linear\_ce}
+  \item $V = 256$ 下 roofline 分析 \\
+        $\Rightarrow$ compute-bound \\
+        $\Rightarrow$ 失去 cuBLAS GEMM 利用率
+  \item 实测比 PyTorch 基线慢 \\
+        \alert{保留作工程严谨性证据}
+\end{itemize}
+
+\bigskip
+\textbf{决策原则}
+\begin{itemize}
+  \item 不是「写了就保留」
+  \item Roofline + 实测双验证
+  \item 负收益的 kernel 也是结论
+\end{itemize}
+\end{column}
+\end{columns}
+\end{frame}
+
+% ============================== 10. 下游任务：MDL 主线总览 ==============================
+\begin{frame}{下游任务：条件码长与表征分析}
+同一份 CC-iGPT 权重（\textbf{不微调 backbone}），从三个侧面提出可检验的证据；\\
+probe 仍需无泄漏选层和匹配对照，不能单独排除数据集记忆：
+
+\medskip
+\centering\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{侧面} & \textbf{任务} & \textbf{测量对象} \\
+\midrule
+表征 & Linear probe       & 线性可分表征更强        \\
+生成 & 图像补全 (inpaint) & AR 条件生成能力         \\
+\midrule
+\multicolumn{3}{@{}l}{\textbf{地基}\;：真实可解性 —— 图像 $\leftrightarrow$ .bin 逐 token gold 编解码 bit-identical，} \\
+\multicolumn{3}{@{}l}{\quad\quad\;\; 验证指定模型/协议下样本 payload 的真实可逆码长} \\
+\bottomrule
+\end{tabular}
+
+\medskip
+\footnotesize\color{muted}
+representation 血脉承 iGPT，density 血脉承 Sparse Transformer（纯生成）；\\
+本工作用统一的比特度量组织问题，但不预设二者存在因果链。
+\end{frame}
+
+% ============================== 下游 1 表征：Linear probe (文字) ==============================
+\begin{frame}{下游 1 表征：probe 方法与结果}
+\begin{columns}[T]
+\begin{column}{0.50\textwidth}
+\small
+\textbf{方法}
+\begin{itemize}\setlength{\itemsep}{2pt}
+  \item 冻结预训练 CC-iGPT，逐层取 hidden state
+  \item 各层训一个线性分类器，测 CIFAR-10 top-1
+  \item v2 fine $+\,\alpha\cdot$ctx 注入，32 层全扫
+\end{itemize}
+
+\bigskip
+\textbf{待检验假设}
+\begin{itemize}
+  \item 条件码长与线性可提取性可能相关
+  \item ctx 注入的因果贡献需要匹配训练消融
+\end{itemize}
+\end{column}
+\begin{column}{0.50\textwidth}
+\small
+\textbf{v3 正式结果}
+\begin{itemize}\setlength{\itemsep}{2pt}
+  \item v3 with-context：L18 = \alert{\textbf{78.558\%}}
+  \item matched no-context：L15 = 70.010\%
+  \item IN64$\to$CIFAR transfer：L18 = 72.656\%
+  \item iGPT-S baseline best L22 = 66.93\%
+  \item validation 选层、5 seeds；不同协议不作因果横比
+\end{itemize}
+
+\bigskip
+{\scriptsize validation 选层、5 个 classifier seeds；最终只评估选定层。}
+\end{column}
+\end{columns}
+\end{frame}
+
+% ============================== 下游 2 生成：图像补全 (图) ==============================
+\figureframe{下游 2 生成：图像补全（AR inpainting）}{下游任务图像补全.png}
+
+% ============================== 下游 2 生成：图像补全 (文字) ==============================
+\begin{frame}{下游 2 生成：补全方法与命题}
+\begin{columns}[T]
+\begin{column}{0.50\textwidth}
+\small
+\textbf{方法}
+\begin{itemize}\setlength{\itemsep}{2pt}
+  \item 提供整图缩略图和前 keep\_frac 比例的 raster token（$\approx$上半）
+  \item AR 续采样补全下半（temperature $+$ top-$k$）
+  \item 无 KV-cache，逐 token 完整 forward
+\end{itemize}
+
+\bigskip
+\textbf{MDL 命题}
+\begin{itemize}
+  \item AR 条件生成能力（Sparse Transformer 同款下游）
+  \item 模型天然支持，不重训
+\end{itemize}
+\end{column}
+\begin{column}{0.50\textwidth}
+\small
+\textbf{产出}
+\begin{itemize}\setlength{\itemsep}{2pt}
+  \item 每行：原图 $|$ 已知上半(灰=待补) $|$ AR 补全
+  \item 前端 demo 实时交互版（可调 keep\% / 温度）
+\end{itemize}
+
+\bigskip
+\textbf{结果}
+\begin{itemize}\setlength{\itemsep}{2pt}
+  \item 仅 CIFAR v2 实用（fine 3072 token）
+  \item 前端实时补全面板可现场换图，调整保留比例与温度
+\end{itemize}
+\end{column}
+\end{columns}
+\end{frame}
+
+% ============================== 下游 3 地基：真实可解性 roundtrip (文字) ==============================
+\begin{frame}{下游 3 地基：可解性方法与命题}
+\begin{columns}[T]
+\begin{column}{0.50\textwidth}
+\small
+\textbf{方法}
+\begin{itemize}\setlength{\itemsep}{2pt}
+  \item 手写 32-bit WNC 算术编解码
+  \item 图像 $\to$ token $\to$ 逐步条件分布 \\
+        $\to$ 真实 bitstream $\to$ 盲解码还原
+  \item 逐像素断言 bit-identical（前端可现场上传图 $\leftrightarrow$ 下载 .bin）
+\end{itemize}
+
+\bigskip
+\textbf{可逆性保证}
+\begin{itemize}
+  \item 无 KV-cache，\textbf{encode / decode 同一逐 token forward}
+  \item 同一模型、数值环境和量化 CDF 下分布逐项一致，才可推出严格可逆
+\end{itemize}
+\end{column}
+\begin{column}{0.50\textwidth}
+\small
+\textbf{Codec 证据边界}
+\begin{itemize}\setlength{\itemsep}{2pt}
+  \item CPU 测试覆盖算术编解码、MDLC v2 容器与小型双流模型的无损往返
+  \item CIFAR-10 当前 identity-v2 manifest 已完成 2/2 GPU roundtrip；ImageNet64 已完成 1/1 GPU 子集 roundtrip
+  \item teacher-forced NLL 不是当前 codec 的文件码长
+\end{itemize}
+
+\bigskip
+\textbf{结果}
+\begin{itemize}\setlength{\itemsep}{2pt}
+  \item 当前可确认：CPU 单测覆盖的符号流与 tiny model 可 bit-identical roundtrip
+  \item CIFAR-10 当前 schema v5 附件验证 2/2 图 pixel-exact，并记录 payload / packed / file overhead
+  \item {\scriptsize 正式回填需记录 checkpoint/config/CDF/runtime hash，并同时报告 payload bpd 与 file bpd。}
+\end{itemize}
+\end{column}
+\end{columns}
+\end{frame}
+
+% ============================== 11. 总结 ==============================
+\begin{frame}{总结：三大创新 $+$ MDL 主线}
+\begin{columns}[T]
+\begin{column}{0.50\textwidth}
+\small
+\textbf{三大创新}
+
+\smallskip
+\textbf{1 方法} —— 单标量参数的双尺度条件注入 \\
+{\scriptsize coarse 量化 token $\to$ bit-exact ctx $\to$ $\alpha\cdot$additive，仅 1 个标量参数}
+
+\smallskip
+\textbf{2 工程} —— 6 类手写 Triton primitive \\
+{\scriptsize $+$ RoPE$\to$FlashAttention pipeline $+$ 1 反面案例；H800 BF16 profile 已完成（forward 平均 10.38x）}
+
+\smallskip
+\textbf{3 分析} —— RGB-bit-exact 评估与 codec 对账 \\
+{\scriptsize CIFAR-10 / ImageNet64 正式 teacher-forced 单模型结果分别为 2.8328 / 3.4812 bpd；v3 probe、CUDA correctness 与 H800 profiling 已回填。}
+\end{column}
+\begin{column}{0.50\textwidth}
+\small
+\textbf{信息论主线：分别测量，再检验关系}
+
+\smallskip
+\begin{itemize}\setlength{\itemsep}{2pt}
+  \item \textbf{表征} —— validation 选层 probe：CIFAR 78.558\%，no-context 70.010\%，IN64 transfer 72.656\%
+  \item \textbf{生成} —— AR 图像补全
+  \item \textbf{地基} —— CPU/tiny 与真实 checkpoint 子集均已验证 bit-identical
+\end{itemize}
+
+\smallskip
+{\scriptsize 用统一的比特度量组织压缩、表征、生成与可解性，并通过后续消融检验它们之间的关系。}
+\end{column}
+\end{columns}
+
+\vfill
+\centering
+\Large \color{ours} 感谢聆听，敬请批评指正
+\end{frame}
+
+\end{document}

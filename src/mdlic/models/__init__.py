@@ -1,1 +1,2 @@
-from .hyperprior import HyperpriorModel 
+from .igpt import IGPT
+from .cc_igpt import CCIGPT

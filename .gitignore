@@ -6,8 +6,13 @@ __pycache__/
 .venv/
 .env
 .ipynb_checkpoints/
+build/
+dist/
+*.egg-info/
 
 # Experiments / outputs (DO NOT COMMIT)
+/figure/
+/figures/
 experiments/
 outputs/
 checkpoints/
@@ -18,8 +23,9 @@ wandb/
 
 # Datasets (DO NOT COMMIT)
 datasets/
-data/raw/
-data/processed/
+
+# Formal JSON manifests are tracked; generated codec payloads are not.
+results/formal/**/bitstreams/
 
 # OS/Editor
 .DS_Store
@@ -27,3 +33,22 @@ data/processed/
 
 # Test images (DO NOT COMMIT)
 assets/
+
+# AI files (DO NOT COMMIT)
+CLAUDE.md
+.claude/
+cv_template.tex
+
+# 论文 PDF/DOCX
+*.docx
+*.pdf
+*.log
+
+# Local research notes
+/future.md
+/theory.md
+reading_plan.md
+plan.md
+
+# 论文草稿（local-only，markdown 草稿 → 复制到 Word）
+thesis/

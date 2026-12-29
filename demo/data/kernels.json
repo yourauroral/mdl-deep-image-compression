@@ -1,0 +1,38 @@
+{
+  "gpu": "NVIDIA H800 PCIe",
+  "shape": "B=64, T=3072, d_model=128, d_ff=384, h=4, V=256, bf16",
+  "warmup": 10,
+  "repeats": 50,
+  "forward_only": {
+    "kernels": [
+      {"name": "Fused RMSNorm", "triton_ms": 0.136, "pytorch_ms": 0.763, "speedup": 5.60, "mem_save_pct": 74.7, "ai": 1.2, "tflops": 0.924, "bottleneck": "Memory"},
+      {"name": "Fused CE+z-loss", "triton_ms": 0.236, "pytorch_ms": 14.798, "speedup": 62.77, "mem_save_pct": 99.6, "ai": 1.5, "tflops": 0.641, "bottleneck": "Memory"},
+      {"name": "Fused SwiGLU", "triton_ms": 0.244, "pytorch_ms": 0.412, "speedup": 1.69, "mem_save_pct": 50.0, "ai": 0.7, "tflops": 0.413, "bottleneck": "Memory"},
+      {"name": "Fused RoPE", "triton_ms": 1.027, "pytorch_ms": 1.685, "speedup": 1.64, "mem_save_pct": 83.4, "ai": 1.5, "tflops": 0.294, "bottleneck": "Memory"},
+      {"name": "Fused Add+RMSNorm", "triton_ms": 0.160, "pytorch_ms": 0.732, "speedup": 4.57, "mem_save_pct": 83.1, "ai": 1.0, "tflops": 0.942, "bottleneck": "Memory"},
+      {"name": "Flash Attention v2", "triton_ms": 0.930, "pytorch_ms": 1.049, "speedup": 1.13, "mem_save_pct": 0.0, "ai": 768.0, "tflops": 166.197, "bottleneck": "Compute"},
+      {"name": "RoPE -> FlashAttn pipeline", "triton_ms": 1.944, "pytorch_ms": 5.276, "speedup": 2.71, "mem_save_pct": 74.5, "ai": 384.4, "tflops": 79.684, "bottleneck": "Compute"},
+      {"name": "Fused Linear+CE (negative control)", "triton_ms": 4.910, "pytorch_ms": 14.384, "speedup": 2.93, "mem_save_pct": 99.2, "ai": 258.7, "tflops": 2.655, "bottleneck": "Compute"}
+    ],
+    "avg_speedup": 10.38,
+    "max_speedup": 62.77,
+    "max_speedup_kernel": "Fused CE+z-loss"
+  },
+  "forward_backward": {
+    "kernels": [
+      {"name": "Fused RMSNorm", "triton_ms": 0.616, "pytorch_ms": 5.470, "speedup": 8.87, "mem_save_pct": 52.0},
+      {"name": "Fused CE+z-loss", "triton_ms": 3.005, "pytorch_ms": 24.585, "speedup": 8.18, "mem_save_pct": 80.0},
+      {"name": "Fused SwiGLU", "triton_ms": 0.875, "pytorch_ms": 1.225, "speedup": 1.40, "mem_save_pct": 0.0},
+      {"name": "Fused RoPE", "triton_ms": 4.757, "pytorch_ms": 6.451, "speedup": 1.36, "mem_save_pct": 50.0},
+      {"name": "Fused Add+RMSNorm", "triton_ms": 0.662, "pytorch_ms": 5.459, "speedup": 8.24, "mem_save_pct": 41.7},
+      {"name": "Flash Attention v2", "triton_ms": 6.290, "pytorch_ms": 6.699, "speedup": 1.07, "mem_save_pct": 36.9},
+      {"name": "RoPE -> FlashAttn pipeline", "triton_ms": 10.866, "pytorch_ms": 15.660, "speedup": 1.44, "mem_save_pct": 49.2},
+      {"name": "Fused Linear+CE (negative control)", "triton_ms": 26.622, "pytorch_ms": 23.439, "speedup": 0.88, "mem_save_pct": -110.0}
+    ],
+    "avg_speedup": 3.93,
+    "max_speedup": 8.87,
+    "max_speedup_kernel": "Fused RMSNorm"
+  },
+  "valid": true,
+  "note": "H800 BF16 diagnostic profile from results/formal/profiling/ (10 warmups, 50 repeats). The chart shows forward-only primitive timings; 10.38x is an unweighted per-kernel mean, not an end-to-end training speedup. Fused Linear+CE is retained as a negative control because its backward path is 0.88x and uses 110% more peak memory."
+}

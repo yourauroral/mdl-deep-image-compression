@@ -1,0 +1,9 @@
+{
+  "dataset": "ImageNet 64x64",
+  "methods": [
+    {"name": "Gated PixelCNN",      "category": "Autoregressive density models", "params": "—",          "bpd": 3.57,   "std": null, "note": "van den Oord 2016"},
+    {"name": "SPN (Subscale)",      "category": "Autoregressive density models", "params": "—",          "bpd": 3.52,   "std": null, "note": "Menick & Kalchbrenner, ICLR 2019；coarse-to-fine 最近邻"},
+    {"name": "Sparse Transformer",  "category": "Autoregressive density models", "params": "152M",       "bpd": 3.44,   "std": null, "note": "Child 2019；strided sparse attention，参数量为原论文自报"},
+    {"name": "CC-iGPT R-only formal (Ours)", "category": "Autoregressive density models", "params": "82.95M", "bpd": 3.4812, "std": 0.9039588571, "primary": true, "note": "正式 teacher-forced 结果：single best.pth + no TTA；49,999 张；逐图 std 0.9040；95% bootstrap CI [3.4734, 3.4898]；schema v5 manifest；另有独立 sample 0 的 pixel-exact sequential roundtrip，全量逐 token codec 未运行"}
+  ]
+}
