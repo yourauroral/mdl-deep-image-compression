@@ -203,7 +203,7 @@ async function renderMetrics(dataset) {
   };
   const colors = neural.map(colorFor);
 
-  // 副标题区分正式单模型主结果与历史 ensemble+TTA diagnostic 数字。
+  // 副标题突出当前正式单模型主结果。
   const panel = document.getElementById("panel-metrics");
   const chartCt = panel.querySelector(".chart-container");
   let desc = panel.querySelector(".panel-desc");
@@ -222,7 +222,7 @@ async function renderMetrics(dataset) {
     primary.append(value, document.createTextNode(" bits/dim"));
     desc.appendChild(primary);
   } else {
-    desc.append(document.createTextNode(" 当前数据集暂无正式单模型结果；已落地 Ours 数字均为历史 ensemble+TTA 诊断结果。"));
+    desc.append(document.createTextNode(" 当前数据集暂无正式单模型结果。"));
   }
 
   // Lollipop: 细线 + 末端粗点。横轴范围按数据自适应（留 ±0.1 余量并对齐 0.05）
@@ -349,10 +349,10 @@ async function renderProbe(dataset) {
   const data = await fetchJSON("/api/probe?dataset=" + dataset);
   if (!data) return;
 
-  const historical = data.protocol_status !== "formal_validation_selected";
+  const formal = data.protocol_status === "formal_validation_selected";
   const status = $("probe-status");
   status.textContent = data.note || `Protocol: ${data.protocol_status || "unknown"}`;
-  status.className = `data-status ${historical ? "data-status-warning" : "data-status-valid"}`;
+  status.className = `data-status ${formal ? "data-status-valid" : "data-status-warning"}`;
   status.hidden = false;
   $("probe-desc").textContent =
     `${data.model}；层曲线仅按其记录的选择协议解释，不从末层下降推断因果机制。`;
@@ -382,7 +382,6 @@ async function renderProbe(dataset) {
         legend: { display: false },
         title: { display: true,
                  text: `${data.model} — ${data.dataset} (${data.num_classes} classes)`
-                       + (historical ? " [历史 test-selected]" : "")
                        + (data.sparse ? " [稀疏锚点]" : ""),
                  color: "#e1e4ed" }
       },
@@ -396,7 +395,7 @@ async function renderProbe(dataset) {
 
 // ── Panel 5: Kernel 性能 ──
 // kernels.json schema：嵌套 `{forward_only: {kernels:[...]}, forward_backward: {kernels:[...]}}`。
-// Kernel 面板只在 valid=true 时渲染 forward_only；无效历史数据仅显示警告。
+// Kernel 面板只在 valid=true 时渲染 forward_only；无效 profile 仅显示警告。
 (async function initKernels() {
   const data = await fetchJSON("/api/kernels");
   if (!data) return;
@@ -405,7 +404,7 @@ async function renderProbe(dataset) {
   const chartWrap = $("kernels-chart-wrap");
   if (data.valid === false) {
     desc.textContent = data.note ||
-      "历史 benchmark 已失效；修正后的 harness 尚未在 GPU 上重跑。";
+      "当前 profile 不可用；请检查 profiling manifest。";
     desc.className = "data-status data-status-warning";
     chartWrap.hidden = true;
     return;
@@ -501,7 +500,7 @@ async function renderScales(dataset) {
         legend: { position: "right" },
         title: {
           display: true,
-          text: `${data.derived_from_rounded_ce ? "历史近似 " : ""}${data.bpd_total} bpd · ${total} tokens`,
+          text: `${data.derived_from_rounded_ce ? "approx. " : ""}${data.bpd_total} bpd · ${total} tokens`,
           color: "#e1e4ed"
         },
         tooltip: {

@@ -14,14 +14,11 @@ Fused Add+RMSNorm Triton Kernel 单元测试 — forward + backward 数值精度
 
 import pytest
 import torch
-import sys
-import os
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q"]))
 
 from mdlic.ops.fused_add_rms_norm import fused_add_rms_norm
-
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton kernel requires CUDA")
 
 
 # ── PyTorch 参考实现 ────────────────────────────────────────────
@@ -77,64 +74,16 @@ class TestFusedAddRMSNorm:
         tol = TOLERANCES[dtype]
         torch.testing.assert_close(out_fused, out_ref, **tol)
 
-    def test_backward_d_residual(self, M, N, dtype):
-        """d_residual 应为 dy（直接传递）"""
+    def test_backward(self, M, N, dtype):
         torch.manual_seed(42)
-
-        # fused 路径
-        r1 = torch.randn(M, N, device="cuda", dtype=dtype, requires_grad=True)
-        s1 = torch.randn(M, N, device="cuda", dtype=dtype, requires_grad=True)
-        w1 = (torch.randn(N, device="cuda", dtype=dtype).abs() + 0.1).requires_grad_(True)
-        out1 = fused_add_rms_norm(r1, s1, w1)
-        out1.sum().backward()
-
-        # 参考路径
-        r2 = r1.data.clone().detach().requires_grad_(True)
-        s2 = s1.data.clone().detach().requires_grad_(True)
-        w2 = w1.data.clone().detach().requires_grad_(True)
-        out2 = add_rms_norm_ref(r2, s2, w2)
-        out2.sum().backward()
-
-        tol = TOLERANCES[dtype]
-        torch.testing.assert_close(r1.grad, r2.grad, **tol)
-
-    def test_backward_d_sublayer(self, M, N, dtype):
-        """d_sublayer allclose"""
-        torch.manual_seed(42)
-
-        r1 = torch.randn(M, N, device="cuda", dtype=dtype, requires_grad=True)
-        s1 = torch.randn(M, N, device="cuda", dtype=dtype, requires_grad=True)
-        w1 = (torch.randn(N, device="cuda", dtype=dtype).abs() + 0.1).requires_grad_(True)
-        out1 = fused_add_rms_norm(r1, s1, w1)
-        out1.sum().backward()
-
-        r2 = r1.data.clone().detach().requires_grad_(True)
-        s2 = s1.data.clone().detach().requires_grad_(True)
-        w2 = w1.data.clone().detach().requires_grad_(True)
-        out2 = add_rms_norm_ref(r2, s2, w2)
-        out2.sum().backward()
-
-        tol = TOLERANCES[dtype]
-        torch.testing.assert_close(s1.grad, s2.grad, **tol)
-
-    def test_backward_dw(self, M, N, dtype):
-        """dw allclose"""
-        torch.manual_seed(42)
-
-        r1 = torch.randn(M, N, device="cuda", dtype=dtype, requires_grad=True)
-        s1 = torch.randn(M, N, device="cuda", dtype=dtype, requires_grad=True)
-        w1 = (torch.randn(N, device="cuda", dtype=dtype).abs() + 0.1).requires_grad_(True)
-        out1 = fused_add_rms_norm(r1, s1, w1)
-        out1.sum().backward()
-
-        r2 = r1.data.clone().detach().requires_grad_(True)
-        s2 = s1.data.clone().detach().requires_grad_(True)
-        w2 = w1.data.clone().detach().requires_grad_(True)
-        out2 = add_rms_norm_ref(r2, s2, w2)
-        out2.sum().backward()
-
-        tol = TOLERANCES[dtype]
-        torch.testing.assert_close(w1.grad, w2.grad, **tol)
+        residual = torch.randn(M, N, device="cuda", dtype=dtype, requires_grad=True)
+        sublayer = torch.randn(M, N, device="cuda", dtype=dtype, requires_grad=True)
+        weight = (torch.randn(N, device="cuda", dtype=dtype).abs() + 0.1).requires_grad_()
+        inputs = (residual, sublayer, weight)
+        actual = torch.autograd.grad(fused_add_rms_norm(*inputs).sum(), inputs)
+        expected = torch.autograd.grad(add_rms_norm_ref(*inputs).sum(), inputs)
+        for got, ref in zip(actual, expected):
+            torch.testing.assert_close(got, ref, **TOLERANCES[dtype])
 
     def test_3d_input(self, M, N, dtype):
         """3D 输入 (B, T, N)"""
@@ -184,35 +133,3 @@ class TestFusedAddRMSNormEdgeCases:
         # d_residual 应该全为 1（因为 dy = ones 且 d_residual = dy）
         expected_dr = torch.ones_like(r)
         torch.testing.assert_close(r.grad, expected_dr, atol=1e-5, rtol=1e-5)
-
-
-if __name__ == "__main__":
-    print("=== Fused Add+RMSNorm Unit Test ===\n")
-    passed = 0
-    total = 0
-    for M, N in SHAPES:
-        for dtype in DTYPES:
-            total += 1
-            try:
-                torch.manual_seed(42)
-                residual = torch.randn(M, N, device="cuda", dtype=dtype)
-                sublayer = torch.randn(M, N, device="cuda", dtype=dtype)
-                w = torch.randn(N, device="cuda", dtype=dtype).abs() + 0.1
-                out_fused = fused_add_rms_norm(residual, sublayer, w)
-                out_ref = add_rms_norm_ref(residual, sublayer, w)
-                tol = TOLERANCES[dtype]
-                torch.testing.assert_close(out_fused, out_ref, **tol)
-                passed += 1
-            except Exception as e:
-                print(f"  FAIL ({M},{N}) {dtype}: {e}")
-    print(f"Forward: {passed}/{total} passed")
-
-    # backward 快速验证
-    r = torch.randn(16, 128, device="cuda", requires_grad=True)
-    s = torch.randn(16, 128, device="cuda", requires_grad=True)
-    w = torch.ones(128, device="cuda", requires_grad=True)
-    out = fused_add_rms_norm(r, s, w)
-    out.sum().backward()
-    assert r.grad is not None and s.grad is not None and w.grad is not None
-    print("Backward: PASSED")
-    print("\nAll quick checks passed!")

@@ -4,23 +4,15 @@ from __future__ import annotations
 
 import json
 import os
-from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Mapping
 
 import numpy as np
 
-from mdlic.provenance import canonical_sha256, file_record
+from mdlic.provenance import canonical_sha256, file_record, package_version
 
 
 DATASET_MANIFEST_FILENAME = "dataset_manifest.json"
 DATASET_MANIFEST_SCHEMA = "mdlic-imagenet64-dataset-v1"
-
-
-def _package_version(name: str) -> str | None:
-    try:
-        return version(name)
-    except PackageNotFoundError:
-        return None
 
 
 def fsync_file(path: str | os.PathLike[str]) -> None:
@@ -105,8 +97,8 @@ def write_imagenet64_manifest(
         "preprocessing": dict(preprocessing),
         "tool_versions": {
             "numpy": np.__version__,
-            "pillow": _package_version("Pillow"),
-            "pyarrow": _package_version("pyarrow"),
+            "pillow": package_version("Pillow"),
+            "pyarrow": package_version("pyarrow"),
         },
         "splits": {
             split: {

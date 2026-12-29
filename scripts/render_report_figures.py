@@ -19,7 +19,6 @@ def _method_label(name: str) -> str:
     replacements = {
         "Sparse Transformer": "Sparse\nTransformer",
         "Image Transformer": "Image\nTransformer",
-        "CC-iGPT R-only v2 (Ours)": "CC-iGPT v2\n(hist. ens.+TTA)",
         "CC-iGPT R-only v2 formal (Ours)": "CC-iGPT v2\n(formal)",
     }
     return replacements.get(name, name.replace(" (Ours)", ""))
@@ -28,10 +27,7 @@ def _method_label(name: str) -> str:
 def render_cifar_baselines() -> None:
     with open(DEMO_DATA / "metrics.json", encoding="utf-8") as handle:
         payload = json.load(handle)
-    methods = [
-        method for method in payload["methods"]
-        if method["bpd"] is not None and method["name"] != "CC-iGPT R-only v1 (Ours)"
-    ]
+    methods = [method for method in payload["methods"] if method["bpd"] is not None]
     methods.sort(key=lambda method: method["bpd"])
 
     labels = [_method_label(method["name"]) for method in methods]
@@ -69,8 +65,7 @@ def render_cifar_baselines() -> None:
     fig.text(
         0.5,
         0.02,
-        "Formal single-checkpoint/no-TTA result: 2.8328 bpd; historical 2.8296 is a "
-        "3-checkpoint probability mixture + hflip diagnostic (6 forwards/image).",
+        "Formal single-checkpoint/no-TTA teacher-forced result: 2.8328 bpd.",
         ha="center",
         fontsize=9,
         color="#9a5d00",

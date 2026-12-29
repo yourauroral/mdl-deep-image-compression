@@ -12,14 +12,11 @@ Fused SwiGLU Triton Kernel 单元测试 — forward + backward 数值精度验�
 import pytest
 import torch
 import torch.nn.functional as F
-import sys
-import os
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q"]))
 
 from mdlic.ops.fused_swiglu import fused_swiglu
-
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton kernel requires CUDA")
 
 
 # ── PyTorch 参考实现 ────────────────────────────────────────────
@@ -67,41 +64,15 @@ class TestFusedSwiGLU:
         tol = TOLERANCES[dtype]
         torch.testing.assert_close(out_fused, out_ref, **tol)
 
-    def test_backward_da(self, M, N, dtype):
-        """反向梯度 da allclose（activation recomputation 路径）"""
+    def test_backward(self, M, N, dtype):
         torch.manual_seed(42)
-
-        # fused 路径
-        a1 = torch.randn(M, N, device="cuda", dtype=dtype, requires_grad=True)
-        b1 = torch.randn(M, N, device="cuda", dtype=dtype, requires_grad=True)
-        out1 = fused_swiglu(a1, b1)
-        out1.sum().backward()
-
-        # 参考路径
-        a2 = a1.data.clone().detach().requires_grad_(True)
-        b2 = b1.data.clone().detach().requires_grad_(True)
-        out2 = swiglu_ref(a2, b2)
-        out2.sum().backward()
-
-        tol = TOLERANCES[dtype]
-        torch.testing.assert_close(a1.grad, a2.grad, **tol)
-
-    def test_backward_db(self, M, N, dtype):
-        """反向梯度 db allclose"""
-        torch.manual_seed(42)
-
-        a1 = torch.randn(M, N, device="cuda", dtype=dtype, requires_grad=True)
-        b1 = torch.randn(M, N, device="cuda", dtype=dtype, requires_grad=True)
-        out1 = fused_swiglu(a1, b1)
-        out1.sum().backward()
-
-        a2 = a1.data.clone().detach().requires_grad_(True)
-        b2 = b1.data.clone().detach().requires_grad_(True)
-        out2 = swiglu_ref(a2, b2)
-        out2.sum().backward()
-
-        tol = TOLERANCES[dtype]
-        torch.testing.assert_close(b1.grad, b2.grad, **tol)
+        a = torch.randn(M, N, device="cuda", dtype=dtype, requires_grad=True)
+        b = torch.randn(M, N, device="cuda", dtype=dtype, requires_grad=True)
+        inputs = (a, b)
+        actual = torch.autograd.grad(fused_swiglu(*inputs).sum(), inputs)
+        expected = torch.autograd.grad(swiglu_ref(*inputs).sum(), inputs)
+        for got, ref in zip(actual, expected):
+            torch.testing.assert_close(got, ref, **TOLERANCES[dtype])
 
     def test_3d_input(self, M, N, dtype):
         """3D 输入 (B, T, N) — 验证 reshape 逻辑"""
@@ -148,33 +119,3 @@ class TestFusedSwiGLUEdgeCases:
         loss.backward()
         assert a.grad is not None and a.grad.isfinite().all()
         assert b.grad is not None and b.grad.isfinite().all()
-
-
-if __name__ == "__main__":
-    print("=== Fused SwiGLU Unit Test ===\n")
-    passed = 0
-    total = 0
-    for M, N in SHAPES:
-        for dtype in DTYPES:
-            total += 1
-            try:
-                torch.manual_seed(42)
-                a = torch.randn(M, N, device="cuda", dtype=dtype)
-                b = torch.randn(M, N, device="cuda", dtype=dtype)
-                out_fused = fused_swiglu(a, b)
-                out_ref = swiglu_ref(a, b)
-                tol = TOLERANCES[dtype]
-                torch.testing.assert_close(out_fused, out_ref, **tol)
-                passed += 1
-            except Exception as e:
-                print(f"  FAIL ({M},{N}) {dtype}: {e}")
-    print(f"Forward: {passed}/{total} passed")
-
-    # backward 快速验证
-    a = torch.randn(16, 128, device="cuda", requires_grad=True)
-    b = torch.randn(16, 128, device="cuda", requires_grad=True)
-    out = fused_swiglu(a, b)
-    out.sum().backward()
-    assert a.grad is not None and b.grad is not None
-    print("Backward: PASSED")
-    print("\nAll quick checks passed!")

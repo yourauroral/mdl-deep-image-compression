@@ -2,7 +2,7 @@ exp_name: "ccigpt_cifar10_s_rgb_ronly_v2"
 
 # CC-iGPT RGB-bit-exact + sub-pixel AR + R-only coarse — 深窄 200ep 版（v2）
 #
-# 与 v1 (ccigpt_cifar10_s_rgb_ronly.yaml, best+TTA 2.9035 历史实验/diagnostic protocol) 的差异：
+# 与 v1 (ccigpt_cifar10_s_rgb_ronly.yaml) 的架构和训练差异：
 #   架构：N=24 → 32（深 33%），d_model=512 → 448（窄 12.5%），d_ff=1376 → 1216，
 #         h=8 → 7（保 d_k=64）；fine 参数 ~76M → ~78.14M（净持平 +2.8%），coarse 不动
 #         （fine 78,136,640 + coarse 4,812,800 + alpha 1 = 单模型 82,949,441）。
@@ -20,14 +20,11 @@ exp_name: "ccigpt_cifar10_s_rgb_ronly_v2"
 # 其他字段 (lr/wd/dropout/drop_path/hflip/RandomCrop/clip/z_loss/coarse_*) 严格
 # 对齐 v1，控制变量。
 #
-# 训练前预测 (2026-05-25, 见 future.md §7.4)：best+TTA hflip → 2.84-2.87；
-#   叠 evaluate.py --ensemble → 2.83-2.85。
-# 训练后实测 (2026-05-27, 200ep 完成)：
-#   in-training (无 TTA / ensemble)：best val ep196 = 2.8312；
-#                                    SWA last 31 = 2.8276；EMA = 2.8301。
-#   历史实验结果（diagnostic protocol，ensemble best+SWA+EMA + TTA hflip）: 2.8296 bpd；旧 ±0.0854 统计口径已作废。
-#   三成员评测加载 3 份各 82,949,441 参数的 checkpoint，hflip 后每图 6 次 forward；
-#   正式 single-checkpoint/no-TTA teacher-forced 重评为 2.8328 bpd（10,000 张）。
+# v1 历史结果（见 figures/training_curves_v1.csv 和 figures/ensemble_compare.tex）
+#   第 100 轮 train 为 2.6294 bpd，val 为 2.9038 bpd（单次前向，无 TTA，历轮最低）。
+#   best checkpoint 加水平翻转 TTA 后为 2.9035 bpd，仅作历史诊断参考。
+#
+# v2 正式评测使用单个 checkpoint、无 TTA，CIFAR-10 test 10,000 张的 teacher-forced 结果为 2.8328 bpd。
 
 model:
   type: ccigpt

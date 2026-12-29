@@ -41,11 +41,9 @@ from torch.utils.data import DataLoader, TensorDataset
 from torchvision import transforms
 from torchvision.datasets import CIFAR10, CIFAR100
 
-# 添加项目根目录到 sys.path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from mdlic.model_factory import build_model_from_config
+from mdlic.model_factory import load_inference_model
 from mdlic.provenance import (
     canonical_sha256,
     dataset_record,
@@ -53,43 +51,12 @@ from mdlic.provenance import (
     git_metadata,
     runtime_metadata,
 )
-from mdlic.utils import clean_state_dict
+from mdlic.utils import load_config, resolve_amp_dtype
 
 
 # ──────────────────────────────────────────────────────────────
 # 1. 工具函数
 # ──────────────────────────────────────────────────────────────
-
-def load_config(path):
-    import yaml
-    with open(path) as f:
-        return yaml.safe_load(f)
-
-
-def build_model(mcfg, device):
-    """构建 IGPT 或 CCIGPT。
-
-    复用 train.py 的工厂函数，确保配置键路径与训练完全一致：
-    CC-iGPT yaml 用平铺键 (d_model 描述 fine、coarse_d_model 描述 coarse)。
-    """
-    return build_model_from_config(mcfg, device)
-
-
-def load_checkpoint(model, ckpt_path, device):
-    """加载 checkpoint（支持完整 ckpt 和纯 state_dict）。
-
-    透明剥 `module.` / `_orig_mod.` 前缀并过滤遗留 persistent=False buffer
-    (如 RoPE inv_freq)，兼容历史 DDP / torch.compile ckpt。
-    """
-    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
-    if 'model_state_dict' in ckpt:
-        model.load_state_dict(clean_state_dict(ckpt['model_state_dict']))
-        epoch = ckpt.get('epoch', '?')
-        print(f"[Linear Probe] 加载 checkpoint (epoch {epoch}): {ckpt_path}")
-    else:
-        model.load_state_dict(clean_state_dict(ckpt))
-        print(f"[Linear Probe] 加载 state_dict: {ckpt_path}")
-
 
 def parse_seeds(value):
     """解析逗号分隔的随机种子，并保留输入顺序。"""
@@ -479,23 +446,13 @@ def main():
     config = load_config(args.config)
     mcfg = config["model"]
 
-    # --- 构建并加载模型 ---
-    model = build_model(mcfg, device)
-    load_checkpoint(model, args.checkpoint, device)
-    model.eval()
-    for p in model.parameters():
-        p.requires_grad_(False)
+    model, epoch = load_inference_model(mcfg, args.checkpoint, device, weights_only=False)
+    print(f"[Linear Probe] 加载 checkpoint (epoch {epoch}): {args.checkpoint}")
+    model.requires_grad_(False)
 
     model_type = mcfg.get("type", "igpt")
-    if model_type == "ccigpt":
-        # CC-iGPT 的 probe 在 fine 子模型的各层 hidden 上做（encode 内部已注入 coarse_ctx）
-        N = model.fine.N_layers
-        d_model = model.fine.d_model
-        fine_seq = model.fine.seq_len
-    else:
-        N = mcfg["N"]
-        d_model = mcfg["d_model"]
-        fine_seq = model.seq_len
+    fine = model.fine if model_type == "ccigpt" else model
+    N, d_model, fine_seq = fine.N_layers, fine.d_model, fine.seq_len
 
     # --- batch_size 自适应 ---
     # 默认 None → 按 fine 序列长度反推一个 token 预算（256×3072=CIFAR 老默认），
@@ -523,11 +480,12 @@ def main():
     # 支持跨数据集 transfer probe：--probe_dataset 覆盖预训练 config 里的数据集，
     # 让 IN64 预训练权重也能探在 CIFAR-10 上。注意：IN64 模型 image_size=64，CIFAR
     # 图会被 resize 32→64（见下方 model_img_size 分支），与 32-native CIFAR 模型的
-    # 66.93/79.33 不是同协议数字（输入分辨率不同），只能作 transfer 趋势看，勿直接横比。
+    # Native 与 transfer 使用不同输入分辨率和预训练数据，不作直接横比。
     dataset_name = args.probe_dataset or config["data"].get("dataset", "cifar100")
     if dataset_name not in ("cifar10", "cifar100"):
         print(f"[Error] linear probe 仅支持 cifar10/cifar100 探针集，收到 '{dataset_name}'。"
-              f"\n  IN64 1000-way probe 需 label-保留 prepare（见 future.md §6.1）。")
+              "\n  ImageNet64 的 1000 类探针需要保留类别标签的数据。"
+              "\n  在 CIFAR-10 上做迁移评测可加 --probe_dataset cifar10 --probe_data_root datasets/。")
         sys.exit(1)
     DatasetClass = CIFAR10 if dataset_name == "cifar10" else CIFAR100
     num_classes = 10 if dataset_name == "cifar10" else 100
@@ -571,13 +529,7 @@ def main():
     test_loader = DataLoader(test_dataset, batch_size=args.batch_size,
                              shuffle=False, num_workers=4, pin_memory=True)
 
-    # --- AMP dtype ---
-    amp_str = config.get("train", {}).get("amp_dtype", None)
-    amp_dtype = None
-    if amp_str == "bf16":
-        amp_dtype = torch.bfloat16
-    elif amp_str == "fp16":
-        amp_dtype = torch.float16
+    amp_dtype = resolve_amp_dtype(config.get("train", {}).get("amp_dtype"))
 
     # --- 特征提取 ---
     print(f"\n{'='*60}")
@@ -607,6 +559,10 @@ def main():
     print(f"[2/4] 在 validation 上比较各层 "
           f"(epochs={args.epochs}, lr={args.lr}, seeds={seeds}) ...\n")
 
+    probe_options = dict(
+        d_model=d_model, num_classes=num_classes, epochs=args.epochs,
+        lr=args.lr, batch_size=args.batch_size, device=device,
+    )
     validation_results = []
     for idx in layer_indices:
         seed_accuracies = []
@@ -616,12 +572,7 @@ def main():
                 train_labels[selection_train_idx],
                 train_features[idx][val_idx],
                 train_labels[val_idx],
-                d_model=d_model,
-                num_classes=num_classes,
-                epochs=args.epochs,
-                lr=args.lr,
-                batch_size=args.batch_size,
-                device=device,
+                **probe_options,
                 seed=seed,
             )
             seed_accuracies.append(accuracy)
@@ -654,12 +605,7 @@ def main():
         accuracy, correctness = train_linear_probe(
             train_features[best_layer], train_labels,
             test_features[best_layer], test_labels,
-            d_model=d_model,
-            num_classes=num_classes,
-            epochs=args.epochs,
-            lr=args.lr,
-            batch_size=args.batch_size,
-            device=device,
+            **probe_options,
             seed=seed,
             return_correctness=True,
         )

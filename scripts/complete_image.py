@@ -26,27 +26,11 @@ import math
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from mdlic.completion import (
-    complete_image as _complete_one,
-)
-
-
-def _build_model(config, checkpoint, device):
-    import torch
-    from mdlic.model_factory import build_model_from_config
-    from mdlic.utils import clean_state_dict
-
-    mcfg = config["model"]
-    model_type = mcfg.get("type", "igpt")
-    model = build_model_from_config(mcfg, device)
-    ckpt = torch.load(checkpoint, map_location=device, weights_only=False)
-    sd = ckpt.get("model_state_dict", ckpt)
-    model.load_state_dict(clean_state_dict(sd))
-    model.eval()
-    return model, model_type
+from mdlic.completion import complete_image
+from mdlic.model_factory import load_inference_model
+from mdlic.utils import load_config
 
 
 def _save_grid(rows, out_path, scale=8):
@@ -109,14 +93,13 @@ def main():
         ap.error("--scale must be >= 1")
 
     import torch
-    import yaml
     from mdlic.data.evaluation import load_evaluation_dataset
 
     torch.manual_seed(args.seed)
-    with open(args.config) as f:
-        config = yaml.safe_load(f)
+    config = load_config(args.config)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model, model_type = _build_model(config, args.checkpoint, device)
+    model_type = config["model"].get("type", "igpt")
+    model, _ = load_inference_model(config["model"], args.checkpoint, device, weights_only=False)
     print(f"== 模型加载 (type={model_type}, device={device}) ==")
 
     dataset, dataset_name = load_evaluation_dataset(config)
@@ -131,9 +114,9 @@ def main():
     for idx in range(args.num_images):
         item = dataset[idx]
         x = (item[0] if isinstance(item, (tuple, list)) else item).unsqueeze(0)
-        o, m, c = _complete_one(model, model_type, x, args.keep_frac,
-                                args.temperature, args.top_k, device)
-        rows.append((o, m, c))
+        rows.append(complete_image(
+            model, model_type, x, args.keep_frac, args.temperature, args.top_k, device,
+        ))
         print(f"  image {idx}: done")
 
     _save_grid(rows, args.out, scale=args.scale)

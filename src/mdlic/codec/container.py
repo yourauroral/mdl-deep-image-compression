@@ -16,7 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
-from ..provenance import runtime_metadata, source_tree_record
+from ..provenance import canonical_json_bytes, runtime_metadata, source_tree_record
+from ..provenance import sha256_file as sha256_file  # public compatibility import
 from .arithmetic import FREQ_TOTAL, pack_bits, unpack_bits
 
 
@@ -86,16 +87,6 @@ class ParsedContainer:
         return self.fixed_header_size + self.metadata_size + self.checksum_size
 
 
-def canonical_json_bytes(value: Any) -> bytes:
-    return json.dumps(
-        value,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-    ).encode("ascii")
-
-
 def canonical_sha256(value: Any) -> str:
     return hashlib.sha256(canonical_json_bytes(value)).hexdigest()
 
@@ -108,14 +99,6 @@ def codec_implementation_fingerprint(repo_root: str | Path | None = None) -> dic
         "execution_source_sha256": source["fingerprint_sha256"],
         "execution_source_file_count": source["file_count"],
     }
-
-
-def sha256_file(path: str | Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def sha256_rgb_bytes(rgb_bytes: bytes) -> str:
@@ -367,6 +350,11 @@ def write_container(
         source_rgb_sha256=source_rgb_sha256,
         width=width,
     )
+    return write_container_bytes(path, blob)
+
+
+def write_container_bytes(path: str | Path, blob: bytes) -> int:
+    """Atomically persist an already serialized MDLC container."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f"{target.name}.tmp.{os.getpid()}")

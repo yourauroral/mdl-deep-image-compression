@@ -1,14 +1,10 @@
 """CC-iGPT 单元测试: 验证 coarse_ctx 注入正确性、shape 对齐、bits/dim 公式与
 关闭 ctx 时退化为 vanilla iGPT。RGB-bit-exact 域唯一。"""
 import math
-import os
-import sys
 
 import pytest
 import torch
 import torch.nn.functional as F
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from mdlic.models.cc_igpt import CCIGPT
 from mdlic.models.igpt import IGPT
@@ -92,12 +88,12 @@ def test_bpd_formula_consistency(small_ccigpt, device):
 
 def test_per_image_bpd_matches_batch_ccigpt(small_ccigpt, device):
     """per-image bpd 均值应与 CC-iGPT coarse+fine 标量 bpd 同口径。"""
-    from scripts.evaluate import _per_image_bpd
+    from mdlic.eval_metrics import per_image_bpd
 
     x = torch.rand(2, 3, 32, 32, device=device)
     with torch.no_grad():
         out = small_ccigpt(x)
-        per_image = _per_image_bpd(small_ccigpt, x, out)
+        per_image = per_image_bpd(small_ccigpt, x, out)
     assert torch.allclose(per_image.mean(), out["bpd"], atol=1e-5, rtol=1e-5)
 
 

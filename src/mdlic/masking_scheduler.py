@@ -3,23 +3,14 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
+
+from .provenance import canonical_json_bytes
 
 
 SCHEDULE_SCHEMA = "mdlic-mask-schedule-v1"
 RASTER_CHUNKS_VERSION = 1
-
-
-def _canonical_json_bytes(value: Any) -> bytes:
-    return json.dumps(
-        value,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-    ).encode("ascii")
 
 
 def _positive_int(value: Any, name: str) -> int:
@@ -75,7 +66,7 @@ class MaskSchedule:
 
     @property
     def sha256(self) -> str:
-        return hashlib.sha256(_canonical_json_bytes(self.to_dict())).hexdigest()
+        return hashlib.sha256(canonical_json_bytes(self.to_dict())).hexdigest()
 
     def to_dict(self) -> dict[str, Any]:
         return {

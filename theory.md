@@ -25,13 +25,6 @@ bpd_total = [8 + CE_coarse·(N_coarse-1)/ln2
 fine 架构：N=32 层，d=448，h=7，SwiGLU FFN，RoPE base=500000，QK-Norm，OLMo2 后归一化
 （`x = x + RMSNorm(sublayer(x))`），权重共享 256-way 输出头，子像素 AR（pixel-first `[R0,G0,B0,R1,...]`），z-loss。总参数约 82.95M（fine ≈ 78M + coarse ≈ 4.81M + α）。
 
-**历史实验结果（diagnostic protocol，不是正式单模型主表）：**
-
-| 数据集     | 设置                                   | bpd        | 位次                                                          |
-|------------|----------------------------------------|------------|---------------------------------------------------------------|
-| CIFAR-10   | ensemble(best+SWA+EMA) + TTA hflip     | 2.8296 | 三成员、6 forwards/image；正式 teacher-forced 结果见下表 |
-| ImageNet64 | ensemble(best+SWA+EMA) + TTA hflip     | 3.4800 | 三成员、旧 batch-level std 作废；正式 teacher-forced 结果见下表 |
-
 **正式 evaluator 结果（schema v5 manifest）：**
 
 | 数据集 | 设置 | bpd | 统计与边界 |
@@ -40,12 +33,12 @@ fine 架构：N=32 层，d=448，h=7，SwiGLU FFN，RoPE base=500000，QK-Norm�
 | CIFAR-10 | single `best.pth` + no TTA + teacher-forced | **2.8328** | 10,000 张；逐图 std 0.6719；bootstrap 95% CI [2.8201, 2.8456] |
 
 这些分数是理想模型 teacher-forced NLL（fp32 logits/fp64 softmax），不是实际
-arithmetic payload/file bpd。ImageNet64 manifest 的 `sequential_roundtrip.status`
-为 `not_run`；CIFAR-10 manifest 已记录 `verified_on_subset` 的 2 张 sequential
-roundtrip，均 pixel-exact、完整性和 RGB checksum 校验通过。该子集证据不能把
-全量 teacher-forced 分数改称完整文件码率。
+arithmetic payload/file bpd。CIFAR-10 manifest 已记录 `verified_on_subset` 的 2 张
+sequential roundtrip，ImageNet64 另有独立 1 张图的 `verified_on_subset` 证据；两者
+均 pixel-exact、完整性和 RGB checksum 校验通过。ImageNet64 全量逐 token codec 未
+运行，子集证据不能把全量 teacher-forced 分数改称完整文件码率。
 
-**下游研究项**：线性探针、图像补全（AR inpainting）、真实无损算术编解码 roundtrip（bit-identical）。旧 probe 曲线曾使用 test 选层，只作为探索性证据；正式结果需按 validation 选层协议重跑。
+**下游研究项**：线性探针、图像补全（AR inpainting）、真实无损算术编解码 roundtrip（bit-identical）。v3 probe 已按 validation 选层协议完成：CIFAR with-context 78.558%（layer 18）、matched no-context 70.010%（layer 15）、ImageNet64→CIFAR transfer 72.656%（layer 18）。
 
 ---
 
@@ -87,14 +80,14 @@ roundtrip，均 pixel-exact、完整性和 RGB checksum 校验通过。该子集
 
 **3. 叠加（Superposition）**：d=448，但有用"概念"的数量远超 448。在高维空间中随机向量近似正交，模型将许多特征以近正交线性方向打包（Toy Models of Superposition）。探针恢复其中之一。
 
-**4. `α · coarse_ctx` 是加性上下文向量**：粗尺度通路的输出被加入第 0 层 token embedding（`cc_igpt.py:164`，`igpt.py:134`），因此可以研究其沿残差流传播的线性效应。但旧 `79.33%` 与 iGPT-S `66.93%` 来自不同深度、宽度和训练预算，不能把差值 `+12.4pp` 因果归因于 coarse context；匹配训练消融完成前只作为研究假设。
+**4. `α · coarse_ctx` 是加性上下文向量**：粗尺度通路的输出被加入第 0 层 token embedding（`cc_igpt.py:164`，`igpt.py:134`），因此可以研究其沿残差流传播的线性效应。v3 的 matched no-context 对照为 70.010%，with-context 为 78.558%；这是同一 checkpoint 的控制实验，但不同设置各自选择最佳层，仍应视为表征证据而非严格因果估计。
 
 ### 3.1 中层峰值（倒 U 形曲线）
 
-旧逐层探索曲线呈先升后降，但层号由 test curve 选择，需按新协议重跑后确认：
+v3 正式协议使用训练集内 validation 选层，再在完整训练集重训 probe 并只评估一次 test：
 
-- **CIFAR v2 native（旧协议）**：L19 = 79.33%（共 32 层）。
-- **IN64→CIFAR transfer（旧协议）**：L0 41.69% → L16 73.19% → L31 64.79%。
+- **CIFAR v2 native with-context**：selected layer 18，最终 test **78.558%**；matched no-context selected layer 15，最终 test **70.010%**。
+- **IN64→CIFAR transfer**：selected layer 18，最终 test **72.656%**；resize 32→64，因此不与 native 32×32 数字直接横比。
 
 这个曲线形状是将本模型与 iGPT 及 LLM 联系起来的指纹：
 
@@ -153,7 +146,7 @@ SAE（*表征*空间中的稀疏性）和 Bayesian Compression（*参数*空间�
 
 ## 6. 阅读清单 (Reading List)
 
-与 `future.md §10` 阅读路径使用同一 **★（易）→ ★★★★★（难）** 标准，两份清单可在一个量表上读。**⭐ = 直接回答研究问题的核心 5 篇**；**粗体** = 对应节的主干引用。标题/年份来自记忆，可信度高——**引用进论文前务必核对 venue/arXiv 编号**（本清单未经引用核查）。
+本节聚焦线性探针与表征，压缩和生成模型的论文见[阅读路线](docs/reading.md)。★ 到 ★★★★★ 表示由易到难，⭐ 标出五篇核心文献，粗体标出各节的主干引用。正式引用前请核对标题、年份、发表信息和 arXiv 编号。
 
 **A. 探针度量的是什么（方法论——先读）**
 

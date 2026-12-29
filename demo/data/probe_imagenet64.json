@@ -3,11 +3,21 @@
   "dataset": "ImageNet64 -> CIFAR-10 (transfer)",
   "num_classes": 10,
   "layers": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31],
-  "accuracy": [41.69, 49.97, 53.88, 58.13, 60.10, 60.04, 63.34, 64.49, 65.92, 67.23, 67.78, 69.10, 70.61, 71.93, 72.64, 73.12, 73.19, 73.18, 72.77, 71.47, 70.84, 70.25, 70.34, 70.25, 69.23, 68.54, 67.62, 67.06, 66.64, 65.32, 65.04, 64.79],
-  "best_layer": 16,
-  "best_accuracy": 73.19,
-  "protocol_status": "historical_test_selected",
-  "uncertainty_status": "unavailable_legacy_single_classifier_run",
+  "accuracy": [41.904, 50.016, 53.864, 58.288, 60.100, 60.992, 63.520, 65.120, 66.216, 67.192, 68.116, 69.364, 70.680, 71.928, 72.568, 73.160, 73.276, 73.160, 73.336, 71.832, 71.720, 71.300, 71.164, 70.380, 69.684, 68.952, 68.476, 67.792, 67.796, 67.144, 66.140, 66.168],
+  "best_layer": 18,
+  "best_accuracy": 72.656,
+  "protocol_status": "formal_validation_selected",
+  "curve_split": "stratified validation subset of training data",
+  "formal_result": {
+    "protocol": "mdlic-linear-probe-v3",
+    "selection_split": "stratified validation subset of training data",
+    "selected_layer": 18,
+    "accuracy": 72.656,
+    "classifier_seed_std": 0.0802,
+    "bootstrap_ci95": [71.8059, 73.4800],
+    "artifact": "results/formal/imagenet64/linear_probe_transfer_v3.csv"
+  },
+  "uncertainty_status": "five_classifier_seeds_and_sample_bootstrap",
   "sparse": false,
-  "note": "历史探索曲线：ImageNet64 ep12 best.pth 冻结后在 resize 32->64 的 CIFAR-10 上 probe；旧脚本使用 test curve 选择 L16，因此 73.19% 不是正式无泄漏结果，且不能与 native 32x32 横比。待按新 validation 选层协议重跑。"
+  "note": "正式 v3 transfer probe 使用 ImageNet64 预训练权重、CIFAR-10 图像 32->64 resize、validation 选层和 5 个 classifier seeds；最终 layer 18 为 72.656%，95% bootstrap CI [71.8059%, 73.4800%]。它与 native 32x32 probe 不作直接横比。"
 }

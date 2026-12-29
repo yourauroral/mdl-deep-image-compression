@@ -47,3 +47,21 @@ def test_swiglu_profile_uses_the_model_fallback_exactly():
         expected = profile_kernels.F.silu(a) * b
         assert actual.dtype == dtype
         assert profile_kernels.torch.equal(actual, expected)
+
+
+def test_benchmark_pair_preserves_timing_and_memory_order(monkeypatch):
+    calls = []
+
+    def time_fn(fn, warmup, repeats):
+        calls.append((fn, warmup, repeats))
+        return len(calls)
+
+    def memory_fn(fn):
+        calls.append(fn)
+        return len(calls)
+
+    monkeypatch.setattr(profile_kernels, "benchmark_fn", time_fn)
+    monkeypatch.setattr(profile_kernels, "measure_memory", memory_fn)
+    result = profile_kernels._benchmark_pair("custom", "reference", 2, 3)
+    assert result == (1, 2, 3, 4)
+    assert calls == [("custom", 2, 3), ("reference", 2, 3), "custom", "reference"]

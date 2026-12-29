@@ -1,10 +1,9 @@
 """
 Fused RoPE Triton Kernel 单元测试 — 数值精度验证。
 
-对比 Triton fused kernel（就地旋转）与 PyTorch apply_rotary_emb（layers.py）。
+对比 Triton fused kernel（非原地旋转）与 PyTorch apply_rotary_emb（layers.py）。
 两者应产生完全相同的旋转结果。
 
-注意: Fused RoPE 是就地操作（in-place），测试前需 clone 输入。
 Triton tl.arange 要求 HALF_DK 为 2 的幂次。
 
 参考:
@@ -14,15 +13,12 @@ Triton tl.arange 要求 HALF_DK 为 2 的幂次。
 
 import pytest
 import torch
-import sys
-import os
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q"]))
 
 from mdlic.ops.fused_rope import fused_apply_rotary_emb
 from mdlic.models.layers import RotaryEmbedding, apply_rotary_emb
-
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton kernel requires CUDA")
 
 
 # ── 测试参数 ────────────────────────────────────────────────────
@@ -59,41 +55,18 @@ class TestFusedRoPE:
         cos, sin = rope(T, device)
         return cos.to(dtype), sin.to(dtype)
 
-    def test_forward_q(self, B, h, T, d_k, dtype):
-        """Q 旋转结果 allclose"""
+    def test_forward(self, B, h, T, d_k, dtype):
+        """Q、K 旋转结果与 PyTorch 一致。"""
         torch.manual_seed(42)
         device = "cuda"
         q = torch.randn(B, h, T, d_k, device=device, dtype=dtype)
         k = torch.randn(B, h, T, d_k, device=device, dtype=dtype)
         cos, sin = self._get_cos_sin(T, d_k, device, dtype)
 
-        # PyTorch 参考
-        q_ref, k_ref = apply_rotary_emb(q.clone(), k.clone(), cos, sin)
-
-        # Fused kernel（就地操作，需 contiguous + clone）
-        q_fused = q.clone().contiguous()
-        k_fused = k.clone().contiguous()
-        q_fused, k_fused = fused_apply_rotary_emb(q_fused, k_fused, cos, sin)
-
-        tol = TOLERANCES[dtype]
-        torch.testing.assert_close(q_fused, q_ref, **tol)
-
-    def test_forward_k(self, B, h, T, d_k, dtype):
-        """K 旋转结果 allclose"""
-        torch.manual_seed(42)
-        device = "cuda"
-        q = torch.randn(B, h, T, d_k, device=device, dtype=dtype)
-        k = torch.randn(B, h, T, d_k, device=device, dtype=dtype)
-        cos, sin = self._get_cos_sin(T, d_k, device, dtype)
-
-        q_ref, k_ref = apply_rotary_emb(q.clone(), k.clone(), cos, sin)
-
-        q_fused = q.clone().contiguous()
-        k_fused = k.clone().contiguous()
-        q_fused, k_fused = fused_apply_rotary_emb(q_fused, k_fused, cos, sin)
-
-        tol = TOLERANCES[dtype]
-        torch.testing.assert_close(k_fused, k_ref, **tol)
+        q_ref, k_ref = apply_rotary_emb(q, k, cos, sin)
+        q_fused, k_fused = fused_apply_rotary_emb(q, k, cos, sin)
+        torch.testing.assert_close(q_fused, q_ref, **TOLERANCES[dtype])
+        torch.testing.assert_close(k_fused, k_ref, **TOLERANCES[dtype])
 
     def test_out_of_place_semantics(self, B, h, T, d_k, dtype):
         """验证 out-of-place 语义：返回新张量，autograd 安全（input 不被覆盖）。"""
@@ -145,33 +118,3 @@ class TestFusedRoPEEdgeCases:
         q_orig = q.clone()
         q_out, _ = fused_apply_rotary_emb(q, q.clone().contiguous(), cos, sin)
         torch.testing.assert_close(q_out, q_orig, atol=1e-5, rtol=1e-5)
-
-
-if __name__ == "__main__":
-    print("=== Fused RoPE Unit Test ===\n")
-    passed = 0
-    total = 0
-    for B, h, T, d_k in SHAPES:
-        for dtype in DTYPES:
-            total += 1
-            try:
-                torch.manual_seed(42)
-                device = "cuda"
-                q = torch.randn(B, h, T, d_k, device=device, dtype=dtype)
-                k = torch.randn(B, h, T, d_k, device=device, dtype=dtype)
-                rope = RotaryEmbedding(d_k).to(device)
-                cos, sin = rope(T, device)
-                cos, sin = cos.to(dtype), sin.to(dtype)
-
-                q_ref, k_ref = apply_rotary_emb(q.clone(), k.clone(), cos, sin)
-                q_f, k_f = fused_apply_rotary_emb(q.clone().contiguous(),
-                                                    k.clone().contiguous(),
-                                                    cos, sin)
-                tol = TOLERANCES[dtype]
-                torch.testing.assert_close(q_f, q_ref, **tol)
-                torch.testing.assert_close(k_f, k_ref, **tol)
-                passed += 1
-            except Exception as e:
-                print(f"  FAIL B{B}_h{h}_T{T}_dk{d_k} {dtype}: {e}")
-    print(f"Forward: {passed}/{total} passed")
-    print("\nAll quick checks passed!")

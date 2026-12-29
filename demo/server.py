@@ -3,8 +3,8 @@
 Demo 可视化后端 — FastAPI + 静态文件。
 
 启动:
-  pip install fastapi uvicorn python-multipart
-  cd demo && uvicorn server:app --reload --port 8000
+  python3 -m pip install -e ".[demo]"
+  uvicorn demo.server:app --reload --port 8000
 
 端点:
   GET  /                — 前端页面
@@ -32,6 +32,9 @@ import logging
 import threading
 
 import numpy as np
+import torch
+import torch.nn.functional as F
+from PIL import Image
 from pathlib import Path
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
@@ -47,7 +50,6 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 
 # 项目根目录
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
 from mdlic.rate import num_model_predictions
@@ -59,7 +61,8 @@ from mdlic.codec.container import (
     sha256_rgb_bytes,
     validate_decoded_rgb,
 )
-from mdlic.codec.sequential import decode_sequence_iter, encode_sequence_iter
+from mdlic.codec.sequential import decode_sequence_iter, encode_sequence_iter, load_codec_model
+from mdlic.utils import load_config
 from mdlic.completion import complete_image
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
@@ -247,21 +250,20 @@ def get_scales(dataset: str = "cifar10"):
     return _load_json(_dataset_json("scales", dataset))
 
 
-def _model_image_size(model, model_type) -> int:
-    """模型的输入边长：CC-iGPT 取 fine 分支，单尺度 iGPT 取自身。
-    用于把上传图 resize 到该 dataset 模型期望的尺寸（CIFAR 32 / IN64 64），
-    取代旧的写死 32。"""
-    return model.fine.image_size if model_type == "ccigpt" else model.image_size
+def _require_model(dataset):
+    """Call only after acquiring the compute lease to keep the cached model live."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model, model_type = _get_cached_model(device, dataset)
+    if model is None:
+        raise HTTPException(
+            status_code=503,
+            detail="No checkpoint available. Place a checkpoint in experiments/*/checkpoints/best.pth",
+        )
+    return device, model, model_type
 
 
 def _read_upload_to_tensor(file: UploadFile, size: int = 32, allow_resize: bool = True):
     """上传图片转模型 RGB tensor，并返回可审计的预处理元数据。"""
-    try:
-        from PIL import Image
-        import torch
-    except ImportError:
-        raise HTTPException(status_code=500, detail="torch/Pillow not installed")
-
     if file.content_type and file.content_type not in ALLOWED_CONTENT_TYPES:
         raise HTTPException(status_code=415, detail=f"Unsupported media type: {file.content_type}")
     contents = file.file.read(MAX_UPLOAD_BYTES + 1)
@@ -311,7 +313,7 @@ def _read_upload_to_tensor(file: UploadFile, size: int = 32, allow_resize: bool 
             "are not preserved"
         ),
     }
-    return x, img, preprocessing
+    return x, preprocessing
 
 
 @app.post("/api/predict")
@@ -326,23 +328,13 @@ def predict(file: UploadFile = File(...), dataset: str = Form("cifar10")):
     注：sync def 形式让 FastAPI 自动放进 threadpool，避免 GPU forward 阻塞
     event loop（async def 里直接调 model(x) 会卡住其它并发请求）。
     """
-    try:
-        import torch
-    except ImportError:
-        raise HTTPException(status_code=500, detail="torch/torchvision not installed")
-
     lease = _acquire_compute_lease()
     try:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        model, model_type = _get_cached_model(device, dataset)
-        if model is None:
-            raise HTTPException(status_code=503, detail="No checkpoint available. Place a checkpoint in experiments/*/checkpoints/best.pth")
+        device, model, model_type = _require_model(dataset)
 
-        size = _model_image_size(model, model_type)
-        x, _, preprocessing = _read_upload_to_tensor(file, size=size, allow_resize=True)
+        x, preprocessing = _read_upload_to_tensor(file, size=model.image_size)
 
         x = x.to(device)
-        model.eval()
         with torch.no_grad():
             out = model(x)
 
@@ -380,7 +372,6 @@ def _b64_png(arr, scale=4):
 
     /api/decode 与 /api/complete 共用，保证各路径出图口径一致。
     """
-    from PIL import Image
     im = Image.fromarray(arr).resize((arr.shape[1] * scale, arr.shape[0] * scale),
                                      Image.Resampling.NEAREST)
     buf = io.BytesIO()
@@ -412,17 +403,41 @@ def _drive_coder(gen, stage, base, total):
     保证每段首尾都有进度行 flush，反代 idle keep-alive 不被这两个窗口击穿。
     """
     cum = base
-    last_m = 0
     try:
         while True:
             m, per_stage_total = next(gen)
             cum = base + m
-            last_m = m
             if cum % _DECODE_PROGRESS_EVERY == 0 or m == per_stage_total:
                 yield json.dumps({"type": "progress", "stage": stage,
                                   "done": cum, "total": total}) + "\n"
     except StopIteration as stop:
-        return stop.value, base + last_m
+        return stop.value, cum
+
+
+def _codec_response(generate, device, lease, action):
+    """Hold the compute slot through the final streaming response chunk."""
+    @torch.no_grad()
+    def stream():
+        try:
+            with torch.amp.autocast(device_type=device.type, enabled=False):
+                yield from generate()
+        except Exception:
+            logger.exception("流式%s失败", action)
+            yield json.dumps({"type": "error", "detail": f"{action}失败（服务端错误，详见后端日志）"}) + "\n"
+        finally:
+            lease.release()
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson")
+
+
+def _start_codec(model, dual):
+    lengths = (model.coarse.seq_len, model.fine.seq_len) if dual else (model.seq_len,)
+    total = num_model_predictions(*lengths)
+    yield json.dumps({
+        "type": "start", "total": total, "unit": "model_predictions",
+        "stages": ["coarse", "fine"] if dual else ["single"],
+    }) + "\n"
+    return total
 
 
 @app.post("/api/encode")
@@ -437,111 +452,70 @@ def encode(file: UploadFile = File(...), dataset: str = Form("cifar10")):
     代价：(N_c-1) + (N_f-1) ≈ 3100 次 forward（与解码同量级），故同样流式吐进度
     （每 ~128 步一行 NDJSON）绕开 AutoDL 反代 idle 超时。
     """
-    try:
-        import torch
-    except ImportError:
-        raise HTTPException(status_code=500, detail="torch/torchvision not installed")
-
     lease = _acquire_compute_lease()
     try:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        model, model_type = _get_cached_model(device, dataset)
-        if model is None:
-            raise HTTPException(status_code=503, detail="No checkpoint available. Place a checkpoint in experiments/*/checkpoints/best.pth")
+        device, model, model_type = _require_model(dataset)
 
         # 编码协议不允许静默 resize：码流只承诺输入转为 RGB 后的模型尺寸像素。
-        x, _, preprocessing = _read_upload_to_tensor(
-            file, size=_model_image_size(model, model_type), allow_resize=False
+        x, preprocessing = _read_upload_to_tensor(
+            file, size=model.image_size, allow_resize=False
         )
     except Exception:
         lease.release()
         raise
 
-    def _gen():
-        try:
-            try:
-                model.eval()
-                with torch.no_grad(), torch.amp.autocast(device_type=device.type, enabled=False):
-                    x_dev = x.to(device).clamp(0, 1).float()
-                    source_rgb = (
-                        (x_dev * 255).round().to(torch.uint8)[0]
-                        .permute(1, 2, 0).contiguous().cpu().numpy().tobytes()
-                    )
-                    source_rgb_sha256 = sha256_rgb_bytes(source_rgb)
-                    identity = model._codec_identity
-                    dual = (model_type == "ccigpt")
-                    if dual:
-                        H = model.fine.image_size
-                        C = model.fine.in_channels
-                        N_c = model.coarse.seq_len
-                        N_f = model.fine.seq_len
-                        total_steps = num_model_predictions(N_c, N_f)
-                        yield json.dumps({"type": "start", "total": total_steps,
-                                          "unit": "model_predictions",
-                                          "stages": ["coarse", "fine"]}) + "\n"
+    def generate():
+        dual = model_type == "ccigpt"
+        total_steps = yield from _start_codec(model, dual)
+        H, C = model.image_size, model.in_channels
+        x_dev = x.to(device).clamp(0, 1).float()
+        c_bits, base, coarse_ctx, enc_tokens = [], 0, None, []
+        if dual:
+            coarse_tokens = model.coarse._tokenize(model._coarse_input(x_dev))
+            gen_c = encode_sequence_iter(model.coarse, coarse_tokens, None, device)
+            c_bits, base = yield from _drive_coder(gen_c, "coarse", 0, total_steps)
+            coarse_ctx = model.ctx_alpha * model._compute_coarse_ctx(coarse_tokens)
+            enc_tokens = coarse_tokens[0].tolist()
 
-                        x_c = model._coarse_input(x_dev)
-                        coarse_tokens = model.coarse._tokenize(x_c)
-                        gen_c = encode_sequence_iter(model.coarse, coarse_tokens, None, device)
-                        c_bits, base = yield from _drive_coder(gen_c, "coarse", 0, total_steps)
-                        coarse_ctx = model.ctx_alpha * model._compute_coarse_ctx(coarse_tokens)
-                        fine_tokens = model.fine._tokenize(x_dev)
-                        gen_f = encode_sequence_iter(model.fine, fine_tokens, coarse_ctx, device)
-                        f_bits, _ = yield from _drive_coder(gen_f, "fine", base, total_steps)
-                        enc_tokens = coarse_tokens[0].tolist() + fine_tokens[0].tolist()
-                    else:
-                        H = model.image_size
-                        C = model.in_channels
-                        N_f = model.seq_len
-                        total_steps = num_model_predictions(N_f)
-                        yield json.dumps({"type": "start", "total": total_steps,
-                                          "unit": "model_predictions",
-                                          "stages": ["single"]}) + "\n"
-                        tokens = model._tokenize(x_dev)
-                        gen = encode_sequence_iter(model, tokens, None, device)
-                        f_bits, _ = yield from _drive_coder(gen, "single", 0, total_steps)
-                        c_bits = []
-                        enc_tokens = tokens[0].tolist()
+        fine = model.fine if dual else model
+        fine_tokens = fine._tokenize(x_dev)
+        gen_f = encode_sequence_iter(fine, fine_tokens, coarse_ctx, device)
+        f_bits, _ = yield from _drive_coder(gen_f, "fine" if dual else "single", base, total_steps)
+        enc_tokens.extend(fine_tokens[0].tolist())
+        source_rgb = (x_dev * 255).round().to(torch.uint8)[0].permute(1, 2, 0).cpu().numpy()
+        blob = build_container_bytes(
+            dual,
+            H,
+            C,
+            c_bits,
+            f_bits,
+            identity=model._codec_identity,
+            source_rgb_sha256=sha256_rgb_bytes(source_rgb.tobytes()),
+        )
+        total_bits = len(c_bits) + len(f_bits)
+        container_meta = parse_container_meta(blob)
+        parts = {"coarse_bits": len(c_bits), "fine_bits": len(f_bits)} if dual else {}
+        yield json.dumps({
+            "type": "done",
+            "model_type": model_type,
+            "filename": "image.mdlc.bin",
+            "bin_b64": base64.b64encode(blob).decode("ascii"),
+            "bin_bytes": len(blob),
+            "container_version": container_meta["version"],
+            "integrity_verified": container_meta["integrity_verified"],
+            "dual": dual,
+            "H": H, "C": C,
+            "neural_bits": total_bits,
+            "achieved_bpd": round(container_meta["payload_bpd"], 4),
+            "payload_bpd": round(container_meta["payload_bpd"], 4),
+            "packed_payload_bpd": round(container_meta["packed_payload_bpd"], 4),
+            "file_bpd": round(container_meta["file_bpd"], 4),
+            "preprocessing": preprocessing,
+            "fingerprint": _tokens_fingerprint(enc_tokens),
+            **parts,
+        }) + "\n"
 
-                    blob = build_container_bytes(
-                        dual,
-                        H,
-                        C,
-                        c_bits,
-                        f_bits,
-                        identity=identity,
-                        source_rgb_sha256=source_rgb_sha256,
-                    )
-                    total_bits = len(c_bits) + len(f_bits)
-                    container_meta = parse_container_meta(blob)
-                    parts = {"coarse_bits": len(c_bits), "fine_bits": len(f_bits)} if dual else {}
-                    yield json.dumps({
-                        "type": "done",
-                        "model_type": model_type,
-                        "filename": "image.mdlc.bin",
-                        "bin_b64": base64.b64encode(blob).decode("ascii"),
-                        "bin_bytes": len(blob),
-                        "container_version": container_meta["version"],
-                        "integrity_verified": container_meta["integrity_verified"],
-                        "dual": dual,
-                        "H": H, "C": C,
-                        "neural_bits": total_bits,
-                        "achieved_bpd": round(container_meta["payload_bpd"], 4),
-                        "payload_bpd": round(container_meta["payload_bpd"], 4),
-                        "packed_payload_bpd": round(container_meta["packed_payload_bpd"], 4),
-                        "file_bpd": round(container_meta["file_bpd"], 4),
-                        "preprocessing": preprocessing,
-                        "fingerprint": _tokens_fingerprint(enc_tokens),
-                        **parts,
-                    }) + "\n"
-            except Exception:   # noqa: BLE001
-                logger.exception("/api/encode 流式编码失败")
-                yield json.dumps({"type": "error",
-                                  "detail": "编码失败（服务端错误，详见后端日志）"}) + "\n"
-        finally:
-            lease.release()
-
-    return StreamingResponse(_gen(), media_type="application/x-ndjson")
+    return _codec_response(generate, device, lease, "编码")
 
 
 def _read_bin_upload(file: UploadFile) -> bytes:
@@ -583,18 +557,10 @@ def decode(file: UploadFile = File(...), dataset: str = Form("cifar10")):
     解码步数由模型几何固定（model.coarse.seq_len / model.fine.seq_len），不受文件
     字段控制 → 无放大攻击面。文件 H/C 必须与当前模型一致，否则解出的分布对不上。
     """
-    try:
-        import torch
-    except ImportError:
-        raise HTTPException(status_code=500, detail="torch/torchvision not installed")
-
     blob = _read_bin_upload(file)
     lease = _acquire_compute_lease()
     try:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        model, model_type = _get_cached_model(device, dataset)
-        if model is None:
-            raise HTTPException(status_code=503, detail="No checkpoint available. Place a checkpoint in experiments/*/checkpoints/best.pth")
+        device, model, model_type = _require_model(dataset)
 
         container_meta = parse_container_meta(blob)
         dual, H, C, c_bits, f_bits = read_container_bytes(
@@ -603,8 +569,7 @@ def decode(file: UploadFile = File(...), dataset: str = Form("cifar10")):
         )
         W = container_meta["W"]
 
-        m_H = model.fine.image_size if model_type == "ccigpt" else model.image_size
-        m_C = model.fine.in_channels if model_type == "ccigpt" else model.in_channels
+        m_H, m_C = model.image_size, model.in_channels
         if (H, W, C) != (m_H, m_H, m_C):
             raise HTTPException(
                 status_code=400,
@@ -620,65 +585,39 @@ def decode(file: UploadFile = File(...), dataset: str = Form("cifar10")):
         lease.release()
         raise
 
-    def _gen():
-        try:
-            try:
-                model.eval()
-                with torch.no_grad(), torch.amp.autocast(device_type=device.type, enabled=False):
-                    if model_type == "ccigpt" and dual:
-                        N_c = model.coarse.seq_len
-                        N_f = model.fine.seq_len
-                        total_steps = num_model_predictions(N_c, N_f)
-                        yield json.dumps({"type": "start", "total": total_steps,
-                                          "unit": "model_predictions",
-                                          "stages": ["coarse", "fine"]}) + "\n"
-                        gen_c = decode_sequence_iter(model.coarse, c_bits, N_c, None, device)
-                        coarse_dec, base = yield from _drive_coder(gen_c, "coarse", 0, total_steps)
-                        coarse_ctx = model.ctx_alpha * model._compute_coarse_ctx(coarse_dec)
-                        gen_f = decode_sequence_iter(model.fine, f_bits, N_f, coarse_ctx, device)
-                        fine_dec, _ = yield from _drive_coder(gen_f, "fine", base, total_steps)
-                        recon_t = fine_dec
-                        total_bits = len(c_bits) + len(f_bits)
-                        n_subpix = H * W * C
-                        fp_tokens = coarse_dec[0].tolist() + fine_dec[0].tolist()
-                    else:
-                        N = model.seq_len
-                        total_steps = num_model_predictions(N)
-                        yield json.dumps({"type": "start", "total": total_steps,
-                                          "unit": "model_predictions",
-                                          "stages": ["single"]}) + "\n"
-                        gen = decode_sequence_iter(model, f_bits, N, None, device)
-                        dec, _ = yield from _drive_coder(gen, "single", 0, total_steps)
-                        recon_t = dec
-                        total_bits = len(f_bits)
-                        n_subpix = H * W * C
-                        fp_tokens = dec[0].tolist()
+    def generate():
+        total_steps = yield from _start_codec(model, dual)
+        base, coarse_ctx, fp_tokens = 0, None, []
+        if dual:
+            gen_c = decode_sequence_iter(model.coarse, c_bits, model.coarse.seq_len, None, device)
+            coarse_dec, base = yield from _drive_coder(gen_c, "coarse", 0, total_steps)
+            coarse_ctx = model.ctx_alpha * model._compute_coarse_ctx(coarse_dec)
+            fp_tokens = coarse_dec[0].tolist()
 
-                    recon_tokens = recon_t[0].tolist()
-                    recon = np.array(recon_tokens, dtype=np.uint8).reshape(H, W, C)
-                    validate_decoded_rgb(recon.tobytes(), container_meta)
-                    achieved_bpd = total_bits / n_subpix
-                    file_bpd = len(blob) * 8 / n_subpix
-                    yield json.dumps({
-                        "type": "done",
-                        "recon_png": _b64_png(recon),
-                        "achieved_bpd": round(achieved_bpd, 4),
-                        "payload_bpd": round(achieved_bpd, 4),
-                        "file_bpd": round(file_bpd, 4),
-                        "rgb_checksum_verified": True,
-                        "neural_bits": total_bits,
-                        "H": H, "C": C,
-                        "fingerprint": _tokens_fingerprint(fp_tokens),
-                    }) + "\n"
-            except Exception:   # noqa: BLE001
-                logger.exception("/api/decode 流式解码失败")
-                yield json.dumps({"type": "error",
-                                  "detail": "解码失败（服务端错误，详见后端日志）"}) + "\n"
-        finally:
-            lease.release()
+        fine = model.fine if dual else model
+        gen_f = decode_sequence_iter(fine, f_bits, fine.seq_len, coarse_ctx, device)
+        fine_dec, _ = yield from _drive_coder(gen_f, "fine" if dual else "single", base, total_steps)
+        recon_tokens = fine_dec[0].tolist()
+        fp_tokens.extend(recon_tokens)
+        total_bits = len(c_bits) + len(f_bits)
+        n_subpix = H * W * C
+        recon = np.array(recon_tokens, dtype=np.uint8).reshape(H, W, C)
+        validate_decoded_rgb(recon.tobytes(), container_meta)
+        achieved_bpd = total_bits / n_subpix
+        file_bpd = len(blob) * 8 / n_subpix
+        yield json.dumps({
+            "type": "done",
+            "recon_png": _b64_png(recon),
+            "achieved_bpd": round(achieved_bpd, 4),
+            "payload_bpd": round(achieved_bpd, 4),
+            "file_bpd": round(file_bpd, 4),
+            "rgb_checksum_verified": True,
+            "neural_bits": total_bits,
+            "H": H, "C": C,
+            "fingerprint": _tokens_fingerprint(fp_tokens),
+        }) + "\n"
 
-    # media_type 用 ndjson；sync 生成器由 Starlette 放进 threadpool，GPU 不阻塞 event loop
-    return StreamingResponse(_gen(), media_type="application/x-ndjson")
+    return _codec_response(generate, device, lease, "解码")
 
 
 # 补全请求采样上限：keep_frac 决定要采样多少 token（越小越慢）。模型无 KV-cache，
@@ -707,11 +646,6 @@ def complete(
     sync def → FastAPI 放进 threadpool，GPU 采样不阻塞 event loop（但单请求会占住
     一个 worker ~数十秒，且与 IN64 训练共享 GPU；属预期，demo 单用户场景可接受）。
     """
-    try:
-        import torch
-    except ImportError:
-        raise HTTPException(status_code=500, detail="torch/torchvision not installed")
-
     # 入参夹紧：keep_frac 下限防超长采样；temperature/top_k 限合理域
     try:
         keep_frac = float(keep_frac)
@@ -730,26 +664,10 @@ def complete(
 
     lease = _acquire_compute_lease()
     try:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        model, model_type = _get_cached_model(device, dataset)
-        if model is None:
-            raise HTTPException(status_code=503, detail="No checkpoint available. Place a checkpoint in experiments/*/checkpoints/best.pth")
+        device, model, model_type = _require_model(dataset)
 
-        x, _, preprocessing = _read_upload_to_tensor(
-            file, size=_model_image_size(model, model_type), allow_resize=True
-        )
-
-        model.eval()
-        with torch.no_grad():
-            o, m, c = complete_image(
-                model,
-                model_type,
-                x,
-                keep_frac,
-                temperature,
-                top_k,
-                device,
-            )
+        x, preprocessing = _read_upload_to_tensor(file, size=model.image_size)
+        o, m, c = complete_image(model, model_type, x, keep_frac, temperature, top_k, device)
     finally:
         lease.release()
 
@@ -782,7 +700,7 @@ _MODEL_CACHE = {
 _MODEL_CACHE_LOCK = threading.Lock()
 
 
-def _evict_cached_model(torch):
+def _evict_cached_model():
     old_model = _MODEL_CACHE["model"]
     old_device = _MODEL_CACHE["device"]
     _MODEL_CACHE.update(dataset=None, device=None, model=None, type=None)
@@ -810,21 +728,16 @@ def _get_cached_model(device, dataset: str = "cifar10"):
                 and _MODEL_CACHE["device"] == device_key):
             return _MODEL_CACHE["model"], _MODEL_CACHE["type"]
 
-        import yaml
-        import torch
-
         # 按优先级尝试该 dataset 的主路径 ckpt（首个 best.pth 在位者胜）。
-        # iGPT 单尺度 baseline 已退出主线（Phase A 历史），不作 fallback。
+        # iGPT 单尺度 baseline 已退出主线，不作 fallback。
         configs_dir = ROOT / "configs"
         experiments_dir = ROOT / "experiments"
 
-        candidate = None
         for cfg_name in _DATASETS[dataset]["configs"]:
             cfg_path = configs_dir / cfg_name
             if not cfg_path.exists():
                 continue
-            with open(cfg_path) as f:
-                config = yaml.safe_load(f)
+            config = load_config(cfg_path)
             exp_name = config.get("exp_name", "")
             ckpt_path = experiments_dir / exp_name / "checkpoints" / "best.pth"
             if not ckpt_path.exists():
@@ -837,69 +750,23 @@ def _get_cached_model(device, dataset: str = "cifar10"):
                     f"demo 主线只支持 CC-iGPT，{cfg_name} 的 "
                     f"model.type={model_type!r} 不匹配"
                 )
-            candidate = (mcfg, model_type, ckpt_path)
-            break
-
-        if candidate is None:
-            return None, None
-
-        mcfg, model_type, ckpt_path = candidate
-        _evict_cached_model(torch)
-
-        from mdlic.model_factory import build_ccigpt_from_config
-        model = build_ccigpt_from_config(mcfg, device)
-
-        # best.pth 是裸 state_dict（torch.save(model.state_dict())），不含
-        # optimizer/epoch 等 Python 对象，可安全使用 weights_only=True
-        # 杜绝 pickle RCE。若未来需加载 epoch_*.pth 这类含训练状态的 ckpt，
-        # 改回 False 并保证 ckpt 来源受信。
-        # 权重先落在 CPU，逐参数复制到目标设备；避免 load_state_dict 期间 GPU 上同时
-        # 保留“模型参数 + 一整份 checkpoint tensor”。
-        ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=True)
-        from mdlic.utils import clean_state_dict
-        if "model_state_dict" in ckpt:
-            state_dict = clean_state_dict(ckpt["model_state_dict"])
-        else:
-            state_dict = clean_state_dict(ckpt)
-        model.load_state_dict(state_dict)
-        del state_dict, ckpt
-        gc.collect()
-        model.eval()
-
-        from mdlic.codec.container import (
-            make_codec_identity,
-            runtime_fingerprint,
-            sha256_file,
-        )
-        model._codec_identity = make_codec_identity(
-            model_type=model_type,
-            model_config=mcfg,
-            checkpoint_sha256=sha256_file(ckpt_path),
-            runtime=runtime_fingerprint(device),
-        )
-
-        _MODEL_CACHE.update(
-            dataset=dataset,
-            device=device_key,
-            model=model,
-            type=model_type,
-        )
-        return model, model_type
+            _evict_cached_model()
+            model, model_type = load_codec_model(mcfg, ckpt_path, device, weights_only=True)
+            _MODEL_CACHE.update(dataset=dataset, device=device_key, model=model, type=model_type)
+            return model, model_type
+        return None, None
 
 
 def _make_heatmap_b64(model, x, logits):
     """根据已计算的 fine logits 生成 32×32 BPP 热力图 (bits/pixel)，返回 base64 PNG。
 
     支持 iGPT 与 CC-iGPT 两种模型：iGPT 直接用自身 _tokenize；CC-iGPT 用
-    fine 子分支的 _tokenize（coarse 分支的 8×8 不贡献热力图；历史分解中它约占
+    fine 子分支的 _tokenize（coarse 分支的 8×8 不贡献热力图；formal 分解中它约占
     4.6% bpd，仍包含在 bpd_total 主指标中）。
 
     单位 bits/pixel（沿 C 通道求和），与 /api/predict 主返回字段 bpd
     (bits/dim) 差 C 倍。
     """
-    import torch
-    import torch.nn.functional as F
-
     # iGPT 自身就是 token model；CC-iGPT 把 token model 包在 .fine 下
     token_model = getattr(model, "fine", model)
     H = W = token_model.image_size

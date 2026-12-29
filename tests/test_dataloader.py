@@ -1,5 +1,4 @@
 import os
-import sys
 
 import pytest
 import yaml
@@ -8,8 +7,6 @@ from torchvision import transforms
 from torchvision.datasets import CIFAR10, CIFAR100
 
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-sys.path.insert(0, project_root)
-
 
 def test_dataloader_smoke():
   config_path = os.path.join(project_root, "configs/igpt_cifar10_s_rgb.yaml")

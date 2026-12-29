@@ -15,21 +15,18 @@ Fused Linear Cross-Entropy 单元测试 — 验证 fused kernel 与分步实现�
 import pytest
 import torch
 import torch.nn.functional as F
-import math
 import sys
 import os
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+if __name__ == "__main__":
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from mdlic.ops.fused_linear_ce import fused_linear_cross_entropy
 
 # fused_linear_ce 在 V=256 下被 roofline 证伪（compute-bound + 三重循环失去
 # cuBLAS GEMM 利用率），保留作反面案例不进训练栈；测试整体 skip 避免误导
 # 维护成本。复现: scripts/profile_kernels.py --kernel fused_linear_ce --roofline。
-pytestmark = [
-    pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton kernel requires CUDA"),
-    pytest.mark.skip(reason="fused_linear_ce 是 roofline 证伪的反面案例 kernel，不进训练栈"),
-]
+pytestmark = pytest.mark.skip(reason="fused_linear_ce 是 roofline 证伪的反面案例 kernel，不进训练栈")
 
 
 # ── PyTorch 参考实现 ────────────────────────────────────────────
@@ -66,7 +63,7 @@ TOLERANCES = {
 class TestFusedLinearCE:
     """Fused Linear+CE+z-loss vs 分步实现"""
 
-    def test_forward_ce(self, M, D, V):
+    def test_forward(self, M, D, V):
         """CE loss allclose"""
         torch.manual_seed(42)
         hidden = torch.randn(M, D, device="cuda")
@@ -77,17 +74,6 @@ class TestFusedLinearCE:
         ce_ref, z_ref = linear_ce_ref(hidden, weight, targets)
 
         torch.testing.assert_close(ce_fused, ce_ref, **TOLERANCES["ce"])
-
-    def test_forward_zloss(self, M, D, V):
-        """z-loss allclose"""
-        torch.manual_seed(42)
-        hidden = torch.randn(M, D, device="cuda")
-        weight = torch.randn(V, D, device="cuda")
-        targets = torch.randint(0, V, (M,), device="cuda")
-
-        ce_fused, z_fused = fused_linear_cross_entropy(hidden, weight, targets)
-        ce_ref, z_ref = linear_ce_ref(hidden, weight, targets)
-
         torch.testing.assert_close(z_fused, z_ref, **TOLERANCES["z"])
 
     @pytest.mark.parametrize("z_w", Z_WEIGHTS,
@@ -148,30 +134,8 @@ class TestFusedLinearCEEdgeCases:
 
 
 if __name__ == "__main__":
-    print("=== Fused Linear Cross-Entropy Unit Test ===\n")
-    passed = 0
-    total = 0
-    for M, D, V in SHAPES:
-        total += 1
-        try:
-            torch.manual_seed(42)
-            hidden = torch.randn(M, D, device="cuda")
-            weight = torch.randn(V, D, device="cuda")
-            targets = torch.randint(0, V, (M,), device="cuda")
-            ce_f, z_f = fused_linear_cross_entropy(hidden, weight, targets)
-            ce_r, z_r = linear_ce_ref(hidden, weight, targets)
-            torch.testing.assert_close(ce_f, ce_r, atol=1e-3, rtol=1e-3)
-            passed += 1
-        except Exception as e:
-            print(f"  FAIL ({M},{D},{V}): {e}")
-    print(f"Forward: {passed}/{total} passed")
-
-    # backward 快速验证
-    h = torch.randn(16, 128, device="cuda", requires_grad=True)
-    w = torch.randn(256, 128, device="cuda")
-    t = torch.randint(0, 256, (16,), device="cuda")
-    ce, z = fused_linear_cross_entropy(h, w, t)
-    (ce + 1e-4 * z).backward()
-    assert h.grad is not None and h.grad.isfinite().all()
-    print("Backward: PASSED")
-    print("\nAll quick checks passed!")
+    suite = TestFusedLinearCE()
+    for shape in SHAPES:
+        suite.test_forward(*shape)
+        suite.test_backward_d_hidden(*shape, z_w=1e-4)
+    print("Fused Linear+CE checks passed")

@@ -16,7 +16,6 @@ import json
 import hashlib
 import random
 import argparse
-import yaml
 import math
 import torch
 import torch.nn as nn
@@ -30,14 +29,10 @@ from torch.utils.tensorboard import SummaryWriter
 import numpy as np
 from torchvision import transforms
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from mdlic.models.layers import get_fused_kernel_status
-from mdlic.model_factory import (
-    build_ccigpt_from_config as _build_ccigpt_from_config,
-    build_igpt_from_config as _build_model_from_config,
-)
+from mdlic.model_factory import build_model_from_config
 from mdlic.eval_metrics import per_image_bpd
 from mdlic.provenance import (
     canonical_sha256 as _canonical_provenance_hash,
@@ -46,7 +41,7 @@ from mdlic.provenance import (
     runtime_metadata,
     source_tree_record,
 )
-from mdlic.utils import seed_everything, compute_bpd, clean_state_dict
+from mdlic.utils import clean_state_dict, compute_bpd, load_config, resolve_amp_dtype, seed_everything
 
 
 TRAINING_STATE_SCHEMA = "mdlic-training-state-v3"
@@ -137,13 +132,7 @@ def _validate_config(config: dict):
     require(tcfg.get('grad_accum_steps', 1) >= 1,
             "train.grad_accum_steps 必须 >= 1")
 
-    amp_dtype = tcfg.get('amp_dtype', 'fp16')
-    # None / "none" / "fp32" 走 fp32 训练（数值敏感场景兜底用，主路径 forward
-    # 已支持 amp_dtype is None 时跳过 autocast）
-    require(amp_dtype in ('fp16', 'bf16', None, 'none', 'fp32'), (
-        f"train.amp_dtype 必须是 'fp16' / 'bf16' / null / 'none' / 'fp32'，"
-        f"got '{amp_dtype}'"
-    ))
+    resolve_amp_dtype(tcfg.get("amp_dtype", "fp16"))
 
     lr_schedule = tcfg.get('lr_schedule', 'cosine')
     require(lr_schedule in ('cosine', 'wsd'), (
@@ -602,6 +591,11 @@ def _checkpoint_meta(config: dict, args, epoch: int, kind: str, seed: int,
     }
 
 
+def _is_sync_step(step_index: int, steps: int, grad_accum_steps: int) -> bool:
+    """Flush the final partial window so DDP sync and optimizer steps coincide."""
+    return (step_index + 1) % grad_accum_steps == 0 or step_index + 1 == steps
+
+
 def _grad_accum_window_size(step_index: int, steps: int, grad_accum_steps: int) -> int:
     """Actual micro-batch count in the accumulation window containing step_index."""
     if not 0 <= step_index < steps:
@@ -670,19 +664,9 @@ def train_one_epoch(model, loader, optimizers, scaler, device,
         x = x.to(device)
         batch_size = x.size(0)
 
-        # DDP no_sync: 梯度累积中间步跳过 AllReduce，只在同步步通信。
-        # Ref: PyTorch DDP 文档 — `DistributedDataParallel.no_sync()` 上下文
-        #      在退出前不会触发梯度 AllReduce，省去 N-1 次跨卡通信。
-        #
-        # is_last_step: 当 len(loader) 不能被 grad_accum_steps 整除时，
-        # epoch 末尾会残留若干个仅完成 backward、未 step 的 micro-batch；
-        # 若不强制 flush，下一轮 zero_grad 会把它们清掉，造成梯度信息丢失
-        # （等价于每 epoch 训练样本少了 (len(loader) % grad_accum_steps) 个）。
-        # 因此最后一步一律视为同步步：执行 step + zero_grad，并打开 AllReduce。
-        is_last_step = (i + 1) == steps
-        is_accumulating = ((i + 1) % grad_accum_steps != 0) and (not is_last_step)
+        sync_step = _is_sync_step(i, steps, grad_accum_steps)
         current_accum_steps = _grad_accum_window_size(i, steps, grad_accum_steps)
-        sync_context = model.no_sync() if (distributed and is_accumulating) else nullcontext()
+        sync_context = model.no_sync() if (distributed and not sync_step) else nullcontext()
 
         with sync_context:
             # AMP autocast：有 scaler 时启用 fp16/bf16 混合精度
@@ -707,8 +691,7 @@ def train_one_epoch(model, loader, optimizers, scaler, device,
             else:
                 loss_scaled.backward()
 
-        # 同步步：完整的累积窗口完成 OR epoch 末尾残余 micro-batch（见上方 is_last_step 注释）
-        if (i + 1) % grad_accum_steps == 0 or (i + 1) == steps:
+        if sync_step:
             # Unscale → clip → step → update
             if scaler is not None:
                 for opt in optimizers:
@@ -876,8 +859,7 @@ def main():
 
     if not os.path.isfile(args.config):
         raise FileNotFoundError(f"配置文件不存在: {args.config}")
-    with open(args.config, 'r') as f:
-        config = yaml.safe_load(f)
+    config = load_config(args.config)
     if not isinstance(config, dict) or "model" not in config or "train" not in config:
         raise ValueError(f"配置文件格式非法，需包含 model / train 字段: {args.config}")
 
@@ -1008,9 +990,9 @@ def main():
     mcfg = config["model"]
     model_type = mcfg.get("type", "igpt")
 
-    if model_type == "ccigpt":
-        model = _build_ccigpt_from_config(mcfg, device)
-        if rank == 0:
+    model = build_model_from_config(mcfg, device)
+    if rank == 0:
+        if model_type == "ccigpt":
             n_params = sum(p.numel() for p in model.parameters())
             n_coarse = sum(p.numel() for p in model.coarse.parameters())
             n_fine   = sum(p.numel() for p in model.fine.parameters())
@@ -1018,11 +1000,7 @@ def main():
                   f"(coarse {n_coarse:,} + fine {n_fine:,}), "
                   f"pool_factor={mcfg['pool_factor']}, "
                   f"coarse_seq={model.coarse.seq_len}, fine_seq={model.fine.seq_len}")
-    else:
-        model = _build_model_from_config(mcfg, device)
 
-    # Fused kernel 状态日志（iGPT/CC-iGPT 使用 Triton kernels）
-    if rank == 0 and model_type in ('igpt', 'ccigpt'):
         kernel_status = get_fused_kernel_status()
         active = sum(kernel_status.values())
         print(f"Fused Triton kernels: {active}/{len(kernel_status)} active")
@@ -1103,13 +1081,7 @@ def main():
         scheduler = None
 
     # Mixed precision: None/"none"/"fp32" → 禁用 AMP 走 fp32（数值敏感场景兜底）
-    amp_cfg = config["train"].get("amp_dtype", "fp16")
-    if amp_cfg in (None, "none", "fp32"):
-        amp_dtype = None
-    elif amp_cfg == "bf16":
-        amp_dtype = torch.bfloat16
-    else:
-        amp_dtype = torch.float16
+    amp_dtype = resolve_amp_dtype(config["train"].get("amp_dtype", "fp16"))
     scaler = GradScaler("cuda") if amp_dtype == torch.float16 else None
     grad_accum_steps = config["train"].get("grad_accum_steps", 1)
 

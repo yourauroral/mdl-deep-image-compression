@@ -35,8 +35,7 @@ import torch
 import torch.nn.functional as F
 import math
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from mdlic.models.layers import apply_swiglu as pytorch_swiglu_reference
 
@@ -86,6 +85,16 @@ def measure_memory(fn):
     return peak_delta / 1024 / 1024
 
 
+def _benchmark_pair(custom_fn, pytorch_fn, warmup, repeats):
+    """Time both implementations before measuring their peak memory deltas."""
+    return (
+        benchmark_fn(custom_fn, warmup, repeats),
+        benchmark_fn(pytorch_fn, warmup, repeats),
+        measure_memory(custom_fn),
+        measure_memory(pytorch_fn),
+    )
+
+
 def _clear_grads(*tensors):
     for tensor in tensors:
         tensor.grad = None
@@ -116,12 +125,7 @@ def bench_fused_rms_norm(M, N, dtype, backward=False, warmup=10, repeats=50):
             out.sum().backward()
             _clear_grads(x, w)
 
-    t_fused = benchmark_fn(fused_fn, warmup, repeats)
-    t_pytorch = benchmark_fn(pytorch_fn, warmup, repeats)
-    mem_fused = measure_memory(fused_fn)
-    mem_pytorch = measure_memory(pytorch_fn)
-
-    return t_fused, t_pytorch, mem_fused, mem_pytorch
+    return _benchmark_pair(fused_fn, pytorch_fn, warmup, repeats)
 
 
 def bench_fused_ce_zloss(M, V, dtype, backward=False, warmup=10, repeats=50):
@@ -150,12 +154,7 @@ def bench_fused_ce_zloss(M, V, dtype, backward=False, warmup=10, repeats=50):
             loss.backward()
             _clear_grads(logits)
 
-    t_fused = benchmark_fn(fused_fn, warmup, repeats)
-    t_pytorch = benchmark_fn(pytorch_fn, warmup, repeats)
-    mem_fused = measure_memory(fused_fn)
-    mem_pytorch = measure_memory(pytorch_fn)
-
-    return t_fused, t_pytorch, mem_fused, mem_pytorch
+    return _benchmark_pair(fused_fn, pytorch_fn, warmup, repeats)
 
 
 def bench_fused_swiglu(M, N, dtype, backward=False, warmup=10, repeats=50):
@@ -179,12 +178,7 @@ def bench_fused_swiglu(M, N, dtype, backward=False, warmup=10, repeats=50):
             out.sum().backward()
             _clear_grads(a, b)
 
-    t_fused = benchmark_fn(fused_fn, warmup, repeats)
-    t_pytorch = benchmark_fn(pytorch_fn, warmup, repeats)
-    mem_fused = measure_memory(fused_fn)
-    mem_pytorch = measure_memory(pytorch_fn)
-
-    return t_fused, t_pytorch, mem_fused, mem_pytorch
+    return _benchmark_pair(fused_fn, pytorch_fn, warmup, repeats)
 
 
 def bench_fused_rope(B, h, T, d_k, dtype, backward=False, warmup=10, repeats=50):
@@ -214,12 +208,7 @@ def bench_fused_rope(B, h, T, d_k, dtype, backward=False, warmup=10, repeats=50)
             (q_out.sum() + k_out.sum()).backward()
             _clear_grads(q, k)
 
-    t_fused = benchmark_fn(fused_fn, warmup, repeats)
-    t_pytorch = benchmark_fn(pytorch_fn, warmup, repeats)
-    mem_fused = measure_memory(fused_fn)
-    mem_pytorch = measure_memory(pytorch_fn)
-
-    return t_fused, t_pytorch, mem_fused, mem_pytorch
+    return _benchmark_pair(fused_fn, pytorch_fn, warmup, repeats)
 
 
 def bench_fused_add_rms_norm(M, N, dtype, backward=False, warmup=10, repeats=50):
@@ -247,12 +236,7 @@ def bench_fused_add_rms_norm(M, N, dtype, backward=False, warmup=10, repeats=50)
             out.sum().backward()
             _clear_grads(residual, sublayer, w)
 
-    t_fused = benchmark_fn(fused_fn, warmup, repeats)
-    t_pytorch = benchmark_fn(pytorch_fn, warmup, repeats)
-    mem_fused = measure_memory(fused_fn)
-    mem_pytorch = measure_memory(pytorch_fn)
-
-    return t_fused, t_pytorch, mem_fused, mem_pytorch
+    return _benchmark_pair(fused_fn, pytorch_fn, warmup, repeats)
 
 
 def bench_flash_attn(B, h, T, d_k, dtype, backward=False, warmup=10, repeats=50):
@@ -281,12 +265,7 @@ def bench_flash_attn(B, h, T, d_k, dtype, backward=False, warmup=10, repeats=50)
             out.sum().backward()
             _clear_grads(q, k, v)
 
-    t_fused = benchmark_fn(fused_fn, warmup, repeats)
-    t_pytorch = benchmark_fn(pytorch_fn, warmup, repeats)
-    mem_fused = measure_memory(fused_fn)
-    mem_pytorch = measure_memory(pytorch_fn)
-
-    return t_fused, t_pytorch, mem_fused, mem_pytorch
+    return _benchmark_pair(fused_fn, pytorch_fn, warmup, repeats)
 
 
 def bench_rope_then_flash_attn(B, h, T, d_k, dtype, backward=False,
@@ -322,12 +301,7 @@ def bench_rope_then_flash_attn(B, h, T, d_k, dtype, backward=False,
             out.sum().backward()
             _clear_grads(q, k, v)
 
-    t_fused = benchmark_fn(custom_fn, warmup, repeats)
-    t_pytorch = benchmark_fn(pytorch_fn, warmup, repeats)
-    mem_fused = measure_memory(custom_fn)
-    mem_pytorch = measure_memory(pytorch_fn)
-
-    return t_fused, t_pytorch, mem_fused, mem_pytorch
+    return _benchmark_pair(custom_fn, pytorch_fn, warmup, repeats)
 
 
 def bench_fused_linear_ce(M, D, V, dtype, backward=False, warmup=10, repeats=50):
@@ -360,12 +334,7 @@ def bench_fused_linear_ce(M, D, V, dtype, backward=False, warmup=10, repeats=50)
             loss.backward()
             _clear_grads(hidden, weight)
 
-    t_fused = benchmark_fn(fused_fn, warmup, repeats)
-    t_pytorch = benchmark_fn(pytorch_fn, warmup, repeats)
-    mem_fused = measure_memory(fused_fn)
-    mem_pytorch = measure_memory(pytorch_fn)
-
-    return t_fused, t_pytorch, mem_fused, mem_pytorch
+    return _benchmark_pair(fused_fn, pytorch_fn, warmup, repeats)
 
 
 def estimate_flops_bytes(kernel_name, M, N, B, h, T, d_k, V, dtype_bytes):
@@ -448,11 +417,18 @@ def estimate_flops_bytes(kernel_name, M, N, B, h, T, d_k, V, dtype_bytes):
 
 # ── 主程序 ──────────────────────────────────────────────────────
 
-ALL_KERNELS = [
-    "fused_rms_norm", "fused_ce_zloss", "fused_swiglu",
-    "fused_rope", "fused_add_rms_norm", "flash_attn",
-    "rope_then_flash_attn", "fused_linear_ce"
-]
+_ATTENTION_DIMS = ("B", "h", "T", "d_k")
+BENCHMARKS = {
+    "fused_rms_norm": (bench_fused_rms_norm, ("M", "d_model")),
+    "fused_ce_zloss": (bench_fused_ce_zloss, ("M", "V")),
+    "fused_swiglu": (bench_fused_swiglu, ("M", "d_ff")),
+    "fused_rope": (bench_fused_rope, _ATTENTION_DIMS),
+    "fused_add_rms_norm": (bench_fused_add_rms_norm, ("M", "d_model")),
+    "flash_attn": (bench_flash_attn, _ATTENTION_DIMS),
+    "rope_then_flash_attn": (bench_rope_then_flash_attn, _ATTENTION_DIMS),
+    "fused_linear_ce": (bench_fused_linear_ce, ("M", "d_model", "V")),
+}
+ALL_KERNELS = list(BENCHMARKS)
 
 
 def main():
@@ -507,51 +483,18 @@ def main():
     print(f"  GPU: {torch.cuda.get_device_name(0)}")
     print(f"{'='*80}\n")
 
+    dimensions = dict(B=B, h=h, T=T, d_k=d_k, M=M, V=V, d_model=d_model, d_ff=d_ff)
     results = []
 
     for kernel_name in args.kernel:
         print(f"Benchmarking {kernel_name}...", end="", flush=True)
         try:
-            if kernel_name == "fused_rms_norm":
-                shape_desc = f"({M}, {d_model})"
-                t_f, t_p, m_f, m_p = bench_fused_rms_norm(
-                    M, d_model, dtype, args.backward, args.warmup, args.repeats)
-
-            elif kernel_name == "fused_ce_zloss":
-                shape_desc = f"({M}, {V})"
-                t_f, t_p, m_f, m_p = bench_fused_ce_zloss(
-                    M, V, dtype, args.backward, args.warmup, args.repeats)
-
-            elif kernel_name == "fused_swiglu":
-                shape_desc = f"({M}, {d_ff})"
-                t_f, t_p, m_f, m_p = bench_fused_swiglu(
-                    M, d_ff, dtype, args.backward, args.warmup, args.repeats)
-
-            elif kernel_name == "fused_rope":
-                shape_desc = f"({B}, {h}, {T}, {d_k})"
-                t_f, t_p, m_f, m_p = bench_fused_rope(
-                    B, h, T, d_k, dtype, args.backward, args.warmup, args.repeats)
-
-            elif kernel_name == "fused_add_rms_norm":
-                shape_desc = f"({M}, {d_model})"
-                t_f, t_p, m_f, m_p = bench_fused_add_rms_norm(
-                    M, d_model, dtype, args.backward, args.warmup, args.repeats)
-
-            elif kernel_name == "flash_attn":
-                shape_desc = f"({B}, {h}, {T}, {d_k})"
-                t_f, t_p, m_f, m_p = bench_flash_attn(
-                    B, h, T, d_k, dtype, args.backward, args.warmup, args.repeats)
-
-            elif kernel_name == "rope_then_flash_attn":
-                shape_desc = f"({B}, {h}, {T}, {d_k})"
-                t_f, t_p, m_f, m_p = bench_rope_then_flash_attn(
-                    B, h, T, d_k, dtype, args.backward,
-                    args.warmup, args.repeats)
-
-            elif kernel_name == "fused_linear_ce":
-                shape_desc = f"({M}, {d_model}, {V})"
-                t_f, t_p, m_f, m_p = bench_fused_linear_ce(
-                    M, d_model, V, dtype, args.backward, args.warmup, args.repeats)
+            benchmark, axes = BENCHMARKS[kernel_name]
+            shape = tuple(dimensions[axis] for axis in axes)
+            shape_desc = str(shape)
+            t_f, t_p, m_f, m_p = benchmark(
+                *shape, dtype, args.backward, args.warmup, args.repeats,
+            )
 
             speedup = t_p / t_f if t_f > 0 else float('inf')
             mem_save = (m_p - m_f) / m_p * 100 if m_p > 0 else 0

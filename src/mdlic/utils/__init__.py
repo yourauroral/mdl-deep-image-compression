@@ -6,6 +6,23 @@ import math
 import random
 import torch
 import numpy as np
+import yaml
+
+
+def load_config(path):
+    with open(path, encoding="utf-8") as handle:
+        return yaml.safe_load(handle)
+
+
+def resolve_amp_dtype(name):
+    """Map the YAML precision setting to autocast dtype (None disables AMP)."""
+    if name in (None, "none", "fp32"):
+        return None
+    if name == "bf16":
+        return torch.bfloat16
+    if name == "fp16":
+        return torch.float16
+    raise ValueError(f"未知 train.amp_dtype: {name!r}，支持 fp16/bf16/null/none/fp32")
 
 
 def seed_everything(seed: int = 42, deterministic: bool = False):

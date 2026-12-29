@@ -2,7 +2,7 @@ exp_name: "ccigpt_imagenet64_v1"
 
 # CC-iGPT RGB-bit-exact + sub-pixel AR + R-only coarse — ImageNet64 跨数据集首版
 #
-# 与 CIFAR-10 v2 (历史 ensemble+TTA 诊断 2.8296 bpd) 的差异：
+# 与 CIFAR-10 v2 的差异：
 #   数据：cifar10 (32×32×3, 50k train) → imagenet64_npy (64×64×3, 1.28M train)
 #   image_size: 32 → 64，pool_factor=4 不变
 #       → coarse  8×8 → 16×16   = 64 → 256 token  (R-only)
@@ -12,7 +12,7 @@ exp_name: "ccigpt_imagenet64_v1"
 #   epochs: 200 → 12 (ImageNet 1.28M / CIFAR 50k = 25.6×；12ep token 量 ≈ CIFAR 200ep × 1.5)
 #       —— 实测 1.2s/micro-step × 53381 step/ep = 17.8 h/ep；
 #       —— 12ep ≈ 8.9 天卡时（vs 40ep 30 天不可行）；
-#       —— 训练 token 量约为 CIFAR v2 的 7.7×；旧 ensemble 预测仅作训练前记录。
+#       —— 训练 token 量约为 CIFAR v2 的 7.7×。
 #   SWA: start_epoch 170/200 → 11/12 (last 2 ckpts，update_interval=1，比例略低于 v2 85% 但 ImageNet 单 ep 信息量大)
 #   EMA: decay 0.9998 → 0.9998 (12ep step ≈ 53k，半衰期 3.5k step ≈ 6.6% 总训，与 v2 同档)
 #   warmup_epochs: 5 → 1 (12ep 太短，warmup 占比 < 1ep；step 数仍 4448 充裕)
@@ -22,18 +22,13 @@ exp_name: "ccigpt_imagenet64_v1"
 # 架构：fine N=32/d=448/h=7 (d_k=64), coarse 4.81M (256d×6L) — 与 v2 完全一致
 #       (控制变量：纯换数据集；如 OOM 再考虑降 N/d 或 sparse-attn)
 #
-# 历史目标：bpd_total < 3.44；正式 single-checkpoint/no-TTA teacher-forced
-# 重评为 3.4812 bpd（49,999 张，schema v5 manifest）；sequential roundtrip 未执行。
+# 正式评测：single-checkpoint/no-TTA teacher-forced，49,999 张，3.4812 bpd。
+# 另有独立 1 张图 sequential roundtrip 已 pixel-exact；全量逐 token codec 不属于本项目必做项。
 #
 # 风险：seq_len=12288 在 fp32 attention 下 batch=12 仍可能 OOM；
 #       fallback: (a) batch 6 + accum 24 (b) activation_checkpointing 已开
-#       (c) 降 N 32→24 + d 448→384 起步 (d) sparse-attn (future.md §6)
+#       (c) 降 N 32→24 + d 448→384 起步 (d) sparse-attn（见 future.md 的高分辨率实验）
 #
-# 训练前预测 (2026-05-28, 12ep + hflip): best+TTA → 3.40-3.55；ensemble → 3.35-3.50。
-# 决策点：ep12 ensemble bpd
-#   < 3.42 → 历史决策记录；不得直接升级为正式主表
-#   3.42-3.50 → warm restart 续训 4 ep（卡时 +3 天）
-#   > 3.50 → debug（ctx α 是否收敛？lr 是否过低？）
 
 model:
   type: ccigpt

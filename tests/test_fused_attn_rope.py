@@ -15,15 +15,12 @@ import pytest
 import torch
 import torch.nn.functional as F
 import math
-import sys
-import os
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q"]))
 
 from mdlic.ops.fused_attn_rope import rope_then_flash_attn
 from mdlic.models.layers import RotaryEmbedding, apply_rotary_emb
-
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton kernel requires CUDA")
 
 
 # ── 测试参数 ────────────────────────────────────────────────────
@@ -101,38 +98,3 @@ class TestFusedAttnRoPEEdgeCases:
         # → output = v
         assert out.shape == (B, h, T, d_k)
         assert out.isfinite().all()
-
-
-if __name__ == "__main__":
-    print("=== RoPE -> Flash Attention Pipeline Test ===\n")
-    passed = 0
-    total = 0
-    for B, h, T, d_k in SHAPES:
-        for dtype in DTYPES:
-            total += 1
-            try:
-                torch.manual_seed(42)
-                device = "cuda"
-                q = torch.randn(B, h, T, d_k, device=device, dtype=dtype)
-                k = torch.randn(B, h, T, d_k, device=device, dtype=dtype)
-                v = torch.randn(B, h, T, d_k, device=device, dtype=dtype)
-                rope = RotaryEmbedding(d_k).to(device)
-                cos, sin = rope(T, device)
-                cos, sin = cos.to(dtype), sin.to(dtype)
-                scale = 1.0 / math.sqrt(d_k)
-
-                out_fused = rope_then_flash_attn(
-                    q.clone().contiguous(), k.clone().contiguous(), v.clone(),
-                    cos, sin, causal=True, softmax_scale=scale
-                )
-                q_ref, k_ref = apply_rotary_emb(q.clone(), k.clone(), cos, sin)
-                out_ref = F.scaled_dot_product_attention(
-                    q_ref, k_ref, v.clone(), is_causal=True
-                )
-                tol = TOLERANCES[dtype]
-                torch.testing.assert_close(out_fused, out_ref, **tol)
-                passed += 1
-            except Exception as e:
-                print(f"  FAIL B{B}_h{h}_T{T}_dk{d_k} {dtype}: {e}")
-    print(f"Forward: {passed}/{total} passed")
-    print("\nAll quick checks passed!")

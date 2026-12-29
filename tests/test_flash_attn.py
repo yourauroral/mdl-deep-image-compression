@@ -1,17 +1,11 @@
 import pytest
 import torch
-import sys
-import os
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..")) 
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q"]))
 
-import torch
+from mdlic.ops.flash_attn import TritonAttention
 
-import triton
-import triton.language as tl
-from mdlic.ops.flash_attn import TritonAttention, _test_op
-
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton kernel requires CUDA")
 
 @pytest.mark.parametrize(
     "batch, heads, seq_len, head_dim, causal",
@@ -22,24 +16,30 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton ke
         (2, 8, 2048, 64, True),    # 较大规模（可能耗时）
         (1, 2, 192, 32, True),     # 非 block 对齐（192 = 64*3，对齐）
         (1, 4, 320, 64, True),     # 非 128 对齐但 64 对齐
+        (4, 8, 2048, 64, True),
+        (4, 8, 2048, 64, False),
     ],
     ids=["causal_medium", "non_causal", "causal_small", "causal_large",
-         "causal_192", "causal_320"]
+         "causal_192", "causal_320", "causal_batch4", "non_causal_batch4"]
 )
-
 def test_flash_attn(batch, heads, seq_len, head_dim, causal):
     """测试 Flash Attention 前向和反向与标准实现的等价性"""
-    # 调用原始的 test_op 函数，它会自动比较 Triton 实现与标准实现
-    _test_op(
-        BATCH_SIZE=batch,
-        NUM_HEADS=heads,
-        SEQ_LEN=seq_len,
-        HEAD_DIM=head_dim,
-        causal=causal,
-        dtype=torch.float16  # 默认使用 float16，可根据需要调整
-    )
+    shape = (batch, heads, seq_len, head_dim)
+    q, k, v = [
+        torch.empty(shape, dtype=torch.float16, device="cuda").normal_(0, 0.5).requires_grad_()
+        for _ in range(3)
+    ]
+    scale = head_dim ** -0.5
+    grad = torch.randn_like(q)
+    scores = (q @ k.transpose(2, 3)) * scale
+    if causal:
+        mask = torch.ones((seq_len, seq_len), dtype=torch.bool, device=q.device).triu(1)
+        scores.masked_fill_(mask, float("-inf"))
+    reference = torch.softmax(scores.float(), dim=-1).to(q.dtype) @ v
+    reference_grads = torch.autograd.grad(reference, (q, k, v), grad)
 
-if __name__ == "__main__":
-    _test_op(BATCH_SIZE=4, NUM_HEADS=8, SEQ_LEN=2048, HEAD_DIM=64, causal=True)
-    _test_op(BATCH_SIZE=4, NUM_HEADS=8, SEQ_LEN=2048, HEAD_DIM=64, causal=False)
-    print("PASSED")
+    actual = TritonAttention.apply(q, k, v, causal, scale).to(q.dtype)
+    actual_grads = torch.autograd.grad(actual, (q, k, v), grad)
+    torch.testing.assert_close(actual, reference, atol=1e-2, rtol=0)
+    for got, expected in zip(actual_grads, reference_grads):
+        torch.testing.assert_close(got, expected, atol=1e-2, rtol=0)

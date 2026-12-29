@@ -5,11 +5,11 @@
 > **无损口径**：本系统所有主结果都在 **RGB-bit-exact** 域报告 — 直接在 RGB uint8 上建模，与 PixelCNN++ / Sparse Transformer 等基线同域可比。
 
 - **Phase A (完成)**: iGPT token-level 自回归压缩 + 6 个进入训练栈的手写 Triton primitive；RoPE→FlashAttention 是两个 kernel 的 pipeline，`fused_linear_ce` 是 V=256 下的负收益反面案例
-- **Phase B (历史实验完成)**: CC-iGPT（Coarse-Conditioned iGPT）双尺度条件自回归 — 浅层 coarse iGPT (R-only 配置 8×8×1, 64 token) 独立编码进 bitstream，UP + 量化后通过 additive embedding（可学习标量 α）注入 fine iGPT (32×32×3, 3072 token)。v1 的 **2.9035 bpd** 是 TTA 诊断协议下的历史实验结果，已被 v2 架构替代
+- **Phase B (完成)**: CC-iGPT（Coarse-Conditioned iGPT）双尺度条件自回归 — 浅层 coarse iGPT (R-only 配置 8×8×1, 64 token) 独立编码进 bitstream，UP + 量化后通过 additive embedding（可学习标量 α）注入 fine iGPT (32×32×3, 3072 token)
 - **Phase C (完成)**: Demo 前端可视化系统 (FastAPI + Chart.js, 7 个展示面板，含交互式无损 codec 图像⇄.bin 真实可解性验证 + 图像补全 AR inpainting 实时面板)
-- **Phase D (历史实验完成, 2026-05-27)**: fine N=24/d=512 → N=32/d=448；每个 checkpoint 对应同一套 `82,949,441` 参数架构，训练 200 epoch 后产出 best/SWA/EMA 三组权重。`2.8296` 是三成员 probability-mixture ensemble + hflip TTA 协议下的历史实验结果：评测时加载 3 个 checkpoint，并对每张图执行 6 次 forward；在新 evaluator 中归类为诊断协议，旧 `±0.0854` 统计口径已作废
+- **Phase D (完成, 2026-05-27)**: fine N=24/d=512 → N=32/d=448；最终 checkpoint 为 `82,949,441` 参数架构，正式报告采用 single `best.pth`、no-TTA、teacher-forced 协议
 - **CIFAR-10 formal benchmark (正式 teacher-forced 评测完成, 2026-08-04)**: 现有 `best.pth` 的单 checkpoint、no-TTA 正式结果为 **2.8328 bpd**（10,000 张，逐图 std `0.6719`，bootstrap 95% CI `[2.8201, 2.8456]`）。同一 codec identity 下的 2 张 sequential roundtrip 已 `verified_on_subset`：两张均 pixel-exact，manifest 已保存于 `results/formal/cifar10/`
-- **ImageNet64 benchmark (正式 teacher-forced 评测完成, 2026-08-03)**: 历史 `3.4800 bpd` 仍是三成员 ensemble + hflip TTA 诊断结果；现有 `best.pth` 的单 checkpoint、no-TTA 正式结果为 **3.4812 bpd**（49,999 张，逐图 std `0.9040`，bootstrap 95% CI `[3.4734, 3.4898]`）。schema v5 manifest 记录实际 `.npy` 样本数、数据文件 SHA-256 和运行环境；另有独立 1 张图的 sequential roundtrip 已 `verified_on_subset`，但尚未挂载到 teacher-forced manifest
+- **ImageNet64 benchmark (正式 teacher-forced 评测完成, 2026-08-03)**: single `best.pth`、no-TTA 正式结果为 **3.4812 bpd**（49,999 张，逐图 std `0.9040`，bootstrap 95% CI `[3.4734, 3.4898]`）。schema v5 manifest 记录实际 `.npy` 样本数、数据文件 SHA-256 和运行环境；另有独立 1 张图的 sequential roundtrip 已 `verified_on_subset`
 - **Linear probe v3 (无泄漏协议完成, 2026-08-06)**: CIFAR-10 native with-context 为 **78.558%**（layer 18，classifier-seed std `0.0268`，bootstrap 95% CI `[77.7278, 79.3700]`），matched no-context ablation 为 **70.010%**（layer 15，std `0.0539`，CI `[69.1315, 70.8866]`）；ImageNet64→CIFAR-10 transfer 为 **72.656%**（layer 18，std `0.0802`，CI `[71.8059, 73.4800]`）。
 - **ImageNet64 传统 codec baseline (完整复核完成, 2026-08-06)**: 验证集完整 49,999 张的 PNG `optimize=True` 为 **5.7063 bpd**，WebP `lossless=True` 为 **4.6365 bpd**（均为包含文件头的 complete-file bpd）；运行时为 Pillow 10.3.0 / zlib 1.2.13 / libwebp 1.3.2，manifest 见 [`results/formal/imagenet64/traditional_codecs_val_full.json`](results/formal/imagenet64/traditional_codecs_val_full.json)
 
@@ -35,16 +35,15 @@
 | Image Transformer | Autoregressive | ≈40M | 2.90 | RGB-bit-exact | Parmar et al., ICML 2018 |
 | PixelSNAIL | Autoregressive | ≈91M | 2.85 | RGB-bit-exact | Chen et al., ICML 2018 |
 | Sparse Transformer | Autoregressive | 59M | 2.80 | RGB-bit-exact | Child et al., 2019 (128 层 strided sparse attention) |
-| CC-iGPT v2 (Ours, historical experiment; diagnostic protocol) | Autoregressive ensemble | 82.95M/member (K=3) | 2.8296 | RGB-bit-exact | best/SWA/EMA probability mixture + hflip TTA；6 forwards/image；非正式单模型主表 |
 | **CC-iGPT v2 (Ours, formal protocol)** | Autoregressive | 82.95M | **2.8328** | RGB-bit-exact | 单 `best.pth`、no-TTA、10,000 张；schema v5 manifest；teacher-forced ideal-model NLL |
 | PNG | Classical codec | — | 5.87 | RGB-bit-exact | 本项目全量 CIFAR-10 test 实测；Pillow PNG `optimize=True` |
 | WebP (lossless) | Classical codec | — | 4.61 | RGB-bit-exact | 本项目全量 CIFAR-10 test 实测；Pillow WebP `lossless=True` |
 
-> **注**：Image Transformer 原论文未报告总参数量；表中 ≈40M 系据官方实现 tensor2tensor `imagetransformer_cifar10_base`（12 层 / d=512 / ff=2048）估算。PixelSNAIL 原论文亦未报告参数量；表中 ≈91M 系据官方实现 `neocxi/pixelsnail-public` 的 CIFAR-10 配置（`h12_noup_smallkey`, `nr_filters=256`, `nr_resnet=4` 默认值 — 官方 README 的 CIFAR 训练命令未覆盖 `--nr_resnet`）逐层核算，脚本见 [`scripts/pixelsnail_paramcount.py`](scripts/pixelsnail_paramcount.py)（PixelCNN++ 校验锚 55.35M 对齐公开 ~53.5M）；原所列 380M 无出处、已撤下。Sparse Transformer 的 59M（CIFAR-10, 128L/d256）与 152M（ImageNet64, 48L/d512）均为原论文自报。
+> **注**：Image Transformer 原论文未报告总参数量；表中 ≈40M 系据官方实现 tensor2tensor `imagetransformer_cifar10_base`（12 层 / d=512 / ff=2048）估算。PixelSNAIL 原论文亦未报告参数量；表中 ≈91M 系据官方 `neocxi/pixelsnail-public` CIFAR-10 配置（`h12_noup_smallkey`, `nr_filters=256`, `nr_resnet=4`）估算。PixelCNN++ 的公开参数量约 53.5M。Sparse Transformer 的 59M（CIFAR-10, 128L/d256）与 152M（ImageNet64, 48L/d512）均为原论文自报。
 
 > **传统 codec 复核（2026-07-26）**：CIFAR-10 test 10,000 张、分母 `32×32×3`。Pillow 12.2.0 / zlib 1.3 下 PNG `optimize=True` 为 `5.866397656 bpd`；Pillow 12.2.0 / libwebp 1.6.0 下 WebP `lossless=True` 为 `4.606462500 bpd`。两者解码后均为 0 张像素不一致；完整协议与数据哈希见 [`demo/data/traditional_codecs.json`](demo/data/traditional_codecs.json)。
 
-`82.95M` 是一个 checkpoint 内去除 tied embedding/head 重复引用后的可训练参数量。best/SWA/EMA 是同一架构、同一训练轨迹导出的三组权重，不应表述成一个“248.85M 参数模型”；但复现 `2.8296` 时仍需加载三个完整 checkpoint，并执行 3 members × 2 flips = 6 次 forward。该结果可以引用，但必须连同 probability-mixture ensemble + hflip TTA 协议一起引用。它不是单模型结果，也不是当前 MDLC codec 的实际文件码率。CIFAR-10 正式单模型 teacher-forced 结果现为 `2.8328 bpd`，完整 manifest 见 [`results/formal/cifar10/teacher_forced.json`](results/formal/cifar10/teacher_forced.json)；ImageNet64 正式结果见下表。
+`82.95M` 是一个 checkpoint 内去除 tied embedding/head 重复引用后的可训练参数量。CIFAR-10 正式单模型 teacher-forced 结果为 `2.8328 bpd`，完整 manifest 见 [`results/formal/cifar10/teacher_forced.json`](results/formal/cifar10/teacher_forced.json)；ImageNet64 正式结果见下表。
 
 ### ImageNet 64×64 对比
 
@@ -53,20 +52,19 @@
 | PixelCNN | Autoregressive | — | 3.57 | RGB-bit-exact | van den Oord et al., 2016 |
 | SPN (Subscale Pixel Network) | Autoregressive | — | 3.52 | RGB-bit-exact | Menick & Kalchbrenner, ICLR 2019 |
 | Sparse Transformer | Autoregressive | 152M | 3.44 | RGB-bit-exact | Child et al., 2019 (strided sparse attention) |
-| CC-iGPT (Ours, historical experiment; diagnostic protocol) | Autoregressive ensemble | 82.95M/member (K=3) | 3.4800 | RGB-bit-exact | best/SWA/EMA + hflip TTA；6 forwards/image；旧 batch-level std 作废 |
 | **CC-iGPT (Ours, formal protocol)** | Autoregressive | 82.95M | **3.4812** | RGB-bit-exact | 单 `best.pth`、no-TTA、49,999 张；schema v5 manifest；teacher-forced ideal-model NLL |
 | PNG | Classical codec | — | 5.7063 | RGB-bit-exact | 本项目 ImageNet64 val 49,999 张实测；完整文件 bpd；Pillow PNG `optimize=True` |
 | WebP (lossless) | Classical codec | — | 4.6365 | RGB-bit-exact | 本项目 ImageNet64 val 49,999 张实测；完整文件 bpd；Pillow WebP `lossless=True` |
 
-历史 `3.4800` 是该 ensemble+TTA 配置的诊断 NLL，不等于单模型结果或实际 bitstream bpd。正式单模型 teacher-forced 结果现为 `3.4812 bpd`，完整 manifest 见 [`results/formal/imagenet64/teacher_forced.json`](results/formal/imagenet64/teacher_forced.json)。该 teacher-forced manifest 的 `sequential_roundtrip.status` 仍为 `not_run`；独立 roundtrip manifest 仅验证了 sample 0，payload `3.1597 bpd`、complete-file `4.5000 bpd`，不能外推为 49,999 张全量码率。
+正式单模型 teacher-forced 结果为 `3.4812 bpd`，完整 manifest 见 [`results/formal/imagenet64/teacher_forced.json`](results/formal/imagenet64/teacher_forced.json)。该 manifest 的 `sequential_roundtrip.status` 保持 `not_run`；独立 roundtrip manifest 仅验证了 sample 0，不能外推为 49,999 张全量文件码率。
 
-> **ImageNet64 传统 codec baseline（2026-08-06）**：AutoDL 上验证集完整 49,999 张的 PNG `optimize=True` 为 **5.7063 bpd**，WebP `lossless=True` 为 **4.6365 bpd**（Pillow 10.3.0 / zlib 1.2.13 / libwebp 1.3.2）。指标分母为 `64×64×3`，包含 PNG/WebP 文件头；完整 manifest 见 [`results/formal/imagenet64/traditional_codecs_val_full.json`](results/formal/imagenet64/traditional_codecs_val_full.json)。此前 2,000 张前缀诊断值 PNG `5.718` / WebP `4.640` 仍保留作抽样记录。传统 codec 的 complete-file bpd 与 CC-iGPT 的 teacher-forced ideal-model NLL 分属不同码率口径，不能将 `3.4812` 表述为已实测 arithmetic payload/file bpd。
+> **ImageNet64 传统 codec baseline（2026-08-06）**：AutoDL 上验证集完整 49,999 张的 PNG `optimize=True` 为 **5.7063 bpd**，WebP `lossless=True` 为 **4.6365 bpd**（Pillow 10.3.0 / zlib 1.2.13 / libwebp 1.3.2）。指标分母为 `64×64×3`，包含 PNG/WebP 文件头；完整 manifest 见 [`results/formal/imagenet64/traditional_codecs_val_full.json`](results/formal/imagenet64/traditional_codecs_val_full.json)。传统 codec 的 complete-file bpd 与 CC-iGPT 的 teacher-forced ideal-model NLL 分属不同码率口径，不能将 `3.4812` 表述为已实测 arithmetic payload/file bpd。
 
 ### 创新点定位
 
-1. **方法 — 单标量参数的双尺度条件注入**：coarse iGPT 量化 token 经 bit-exact 反量化/上采样/重 tokenize 后，复用 `fine.token_embed` 得到 `coarse_ctx`，再以可学习标量 α 做 additive 注入。整个 ctx 通路只引入 1 个标量参数；encoder/decoder 共用同一函数，bitstream 真实可解码。历史 checkpoint 使用双流等权目标 `loss_coarse + loss_fine`；它不是严格码长加权，本轮不改变该目标。
+1. **方法 — 单标量参数的双尺度条件注入**：coarse iGPT 量化 token 经 bit-exact 反量化/上采样/重 tokenize 后，复用 `fine.token_embed` 得到 `coarse_ctx`，再以可学习标量 α 做 additive 注入。整个 ctx 通路只引入 1 个标量参数；encoder/decoder 共用同一函数，bitstream 真实可解码。训练使用双流等权目标 `loss_coarse + loss_fine`；它不是严格码长加权，本轮不改变该目标。
 2. **工程 — 6 个训练用手写 Triton primitive + pipeline + 反面案例**：RoPE→FlashAttention 是两个 kernel 的组合 pipeline，不另计融合 primitive；`fused_linear_ce` 在 V=256 下保留作负收益案例。H800 BF16 诊断 profile（`B=64,T=3072,d_model=128,d_ff=384,h=4`）显示 fused CE+z-loss 前向/反向 `62.77x/8.18x`，RoPE→FlashAttention `2.71x/1.44x`；`fused_linear_ce` 反向 `0.88x` 且峰值显存增加约 `110%`，不进入训练栈。完整输出见 [`results/formal/profiling/`](results/formal/profiling/)。
-3. **分析 — RGB-bit-exact 评估与真实 codec 对账**：历史 ensemble/TTA 和 probe 曲线作为探索结果保留；正式产物要求单模型 manifest、逐图统计、真实 payload/file bpd 与无损 roundtrip。
+3. **分析 — RGB-bit-exact 评估与真实 codec 对账**：正式产物要求单模型 manifest、逐图统计、真实 payload/file bpd 与无损 roundtrip。
 
 ## 快速开始
 
@@ -145,17 +143,11 @@ python3 scripts/run_formal_evaluations.py imagenet64 \
 
 manifest 的 `evaluation_execution` 另存 DDP world size、collective backend、无 padding stride 分片、每 rank batch size 与 DataLoader worker 数；多卡启动信息不会因 worker 进程只看到 `evaluate.py` 参数而丢失。
 
-ImageNet64 的逐 token roundtrip 在无 KV-cache 下非常昂贵，可先只生成 full-set teacher-forced manifest；没有实际运行就保持 `sequential_roundtrip.status=not_run`，不能补写或推断该证明。生成产物说明见 [`results/formal/README.md`](results/formal/README.md)。
-
-历史 `2.8296` 诊断协议只在需要复核时运行：
-
-```bash
-CIFAR_RUN=experiments/ccigpt_cifar10_s_rgb_ronly_v2
-python3 scripts/evaluate.py \
-    --config configs/ccigpt_cifar10_s_rgb_ronly_v2.yaml \
-    --ensemble "$CIFAR_RUN/checkpoints/best.pth,$CIFAR_RUN/checkpoints/swa.pth,$CIFAR_RUN/checkpoints/ema.pth" \
-    --tta_hflip --per_image_stats
-```
+ImageNet64 的逐 token roundtrip 在无 KV-cache 下非常昂贵；当前已有独立 1 张图的
+pixel-exact verification manifest，但它不会自动挂载到 teacher-forced 结果。全量
+teacher-forced 评测不需要运行 49,999 张 sequential codec；没有实际运行就保持
+`sequential_roundtrip.status=not_run`，不能补写或推断该证明。生成产物说明见
+[`results/formal/README.md`](results/formal/README.md)。
 
 ### Linear Probe
 
@@ -166,7 +158,7 @@ python3 scripts/linear_probe.py \
     --checkpoint experiments/ccigpt_cifar10_s_rgb_ronly_v2/checkpoints/best.pth \
     --layers all
 
-# IN64 -> CIFAR-10 transfer probe（32->64 resize；旧 73.19% 需按新协议重跑）
+# IN64 -> CIFAR-10 transfer probe（32->64 resize；v3 正式结果 72.656%，layer 18）
 python3 scripts/linear_probe.py \
     --config configs/ccigpt_imagenet64_v1.yaml \
     --checkpoint experiments/ccigpt_imagenet64_v1/checkpoints/best.pth \
@@ -203,38 +195,41 @@ capability、TF32/SDP/determinism 等数值 runtime，并保存预处理后 RGB 
 
 ### ImageNet64
 
-以下两条预处理路径二选一，输出都会包含实际 shape、文件 hash 与工具版本的
-`dataset_manifest.json`：
+按手头的数据格式选择一种预处理方式。两种脚本都会生成 `train.npy`、`val.npy`
+和 `dataset_manifest.json`，记录样本形状、文件哈希和工具版本。请为不同来源使用独立的输出目录。
+
+**已有 PNG 图片**时，将训练集和验证集分别放在两个目录下。脚本按文件名排序，只读取目录顶层的
+`*.png`，按需转为 64×64 RGB。训练配置中的 `data.train` 和 `data.valid` 都指向输出目录。
 
 ```bash
-# 已有 64×64 PNG
 python3 scripts/prepare_imagenet64_png.py \
-    --train_dir /root/autodl-tmp/imagenet64/train_64x64 \
-    --val_dir /root/autodl-tmp/imagenet64/valid_64x64 \
-    --out_dir /root/autodl-tmp/imagenet64_png --workers 16
+    --train_dir experiments/train_64x64 \
+    --val_dir experiments/valid_64x64 \
+    --out_dir datasets/imagenet64_png --workers 8
+```
 
-# 原始 parquet shard；默认保留已处理文件，便于审计和恢复
+**已有 Parquet 分片**时，可使用流式预处理。中断后重新运行，脚本会从上次保存的进度继续处理。
+
+```bash
 python3 scripts/prepare_imagenet64_streaming.py \
     --raw_dir datasets/imagenet64_hf/raw \
     --out_dir /root/autodl-tmp/imagenet64_png
+```
 
-# 传统 codec baseline 诊断抽样（PNG/WebP lossless bpd，前 2000 张）
-OMP_NUM_THREADS=1 python3 scripts/traditional_codec_bpd.py \
-    /root/autodl-tmp/imagenet64_png/val.npy --limit 2000 \
-    --result_json results/formal/imagenet64/traditional_codecs_val_prefix2000.json
+流式脚本默认保留原始分片。磁盘受限且已有其他副本时，可显式增加 `--delete_processed`。
+脚本在输出写入磁盘、回读验证并保存进度后删除对应分片，操作不可恢复。
 
-# 正式 ImageNet64 传统 codec 基线（完整 49,999 张验证集，运行较慢）
+**评测传统 codec** 时，传入对应输出目录下的 `val.npy`。正式记录使用了 49,999 张验证图。
+
+```bash
 OMP_NUM_THREADS=1 python3 scripts/traditional_codec_bpd.py \
     /root/autodl-tmp/imagenet64_png/val.npy --limit 0 \
     --result_json results/formal/imagenet64/traditional_codecs_val_full.json
 ```
 
-磁盘确实受限且已有其他原始数据副本时，可显式增加 `--delete_processed`。脚本只会在
-输出 fsync、回读验证和 state 提交完成后删除对应 shard，但该选项仍不可恢复。
-
 ### 训练新实验
 
-先复制一个配置、修改 `exp_name`，再设置下面两个变量。不要用历史实验的 `exp_name`
+先复制一个配置、修改 `exp_name`，再设置下面两个变量。不要复用已有实验的 `exp_name`
 直接启动新训练，以免把产物写进已有目录。
 
 ```bash
@@ -407,7 +402,7 @@ git pull --ff-only origin dev
 
 ### CC-iGPT (`models/cc_igpt.py`)
 
-Coarse-Conditioned iGPT —— 双尺度条件式自回归，复用 iGPT 训练栈与 Triton kernels。历史训练采用 coarse/fine 两流平均 CE 等权；正式 bpd 则按实际 token 数和首 token 先验计算，两者不要混为同一口径。
+Coarse-Conditioned iGPT —— 双尺度条件式自回归，复用 iGPT 训练栈与 Triton kernels。训练采用 coarse/fine 两流平均 CE 等权；正式 bpd 则按实际 token 数和首 token 先验计算，两者不要混为同一口径。
 
 | 组件 | 说明 |
 |------|------|
@@ -417,7 +412,7 @@ Coarse-Conditioned iGPT —— 双尺度条件式自回归，复用 iGPT 训练�
 | Ctx 注入 | AR shift `coarse_ctx[:, 1:]`（ctx[i] 对应 fine 被预测位置 i，PixelCNN++ conditional 标准语义）→ `α · coarse_ctx`（additive，仅引入 1 个标量参数 α） |
 | 可学习 α | `nn.Parameter(torch.ones(1))`，初始 1.0；模型自适应注入强度 |
 | 联合 bits/dim | `[8 + CE_c·(N_c-1)/ln(2) + 8 + CE_f·(N_f-1)/ln(2)] / N_f`；两个 stream 的首 token 均按 8 bit 计入 |
-| 训练 | 历史 checkpoint 使用 `loss = loss_coarse + loss_fine`（两流平均 CE 等权）；不是严格 rate weighting，本轮保持不变 |
+| 训练 | 使用 `loss = loss_coarse + loss_fine`（两流平均 CE 等权）；不是严格 rate weighting |
 
 设计参考: Burt & Adelson "Laplacian Pyramid" (1983)、van den Oord "Conditional PixelCNN" (NeurIPS 2016, additive 条件)、Tian "VAR" (NeurIPS 2024)。
 
@@ -425,7 +420,7 @@ Coarse-Conditioned iGPT —— 双尺度条件式自回归，复用 iGPT 训练�
 
 masked 研究线与原 AR forward 分离：fine 输入是完整未移位序列，显式 input-only `[MASK]` embedding，输出仍为 256-way tied categorical head，attention 使用 `is_causal=False`。`MaskSchedule` 把精确 group 顺序序列化并哈希；grouped codec 每组只 forward 一次，先冻结整组 CDF，再编码/解码该组全部 token。测试覆盖 `K=T` 的 100 个合成 roundtrip，以及 tiny 模型的 schedule NLL、量化 CDF NLL、payload、packed payload 和 MDLC file bpd 对账。
 
-这只是 E1/E2 的 CPU 协议地基，不是训练结果。尚未接入 CIFAR 训练配置，也不报告 masked CE/NELBO 为 bpd；旧 AR checkpoint 与新类参数结构不同，未来只能用 `--init_from` 做 shape-compatible 初始化，不能 `--resume`。
+目前 CPU 文件测试覆盖单流 `MaskedIGPT`。下一步要把 coarse 码流写入同一文件，验证双流解码后再接入 CIFAR-10 训练。CC-MDLM 尚无训练结果。旧 AR 权重仅可用于初始化形状兼容的参数。详见[研究计划](future.md)。
 
 ### 共享层 (`models/layers.py`)
 
@@ -463,10 +458,10 @@ src/mdlic/
 └── utils/     seed, bpd, clean_state_dict
 scripts/       train.py, evaluate.py, run_formal_evaluations.py, linear_probe.py,
                complete_image.py, verify_lossless.py, profile_kernels.py,
-               traditional_codec_bpd.py, pixelsnail_paramcount.py, render_report_figures.py,
+               traditional_codec_bpd.py, render_report_figures.py,
                prepare_imagenet64_png.py, prepare_imagenet64_streaming.py
 configs/       igpt_cifar10_s_rgb,
-               ccigpt_cifar10_s_rgb_ronly      (R-only v1 历史实验/diagnostic protocol, 100ep, 已被 v2 替代),
+               ccigpt_cifar10_s_rgb_ronly      (R-only v1, 100ep),
                ccigpt_cifar10_s_rgb_ronly_v2   (深窄 N=32/d=448 + 200ep；formal 2.8328 bpd，2-image roundtrip verified),
                ccigpt_imagenet64_v1            (ImageNet64 12ep；formal 3.4812 bpd，1-image roundtrip verified)
 tests/         单元测试（含 test_ccigpt_smoke / test_arithmetic_codec）
@@ -493,4 +488,8 @@ demo/
 
 **表征 / 可解释性**: 详见 [theory.md](theory.md)（MDL + LRH + MDL probing 三段论 + 阅读清单）
 
-> 完整阅读路径（7 阶，从信息论地基到「超越压缩」）见版本化路线文档 [future.md](future.md)。本地执行清单记录在 ignored 的 `plan.md`。
+## 研究文档
+
+- [研究计划](future.md) · CC-MDLM 分组编解码协议、实验顺序与验收标准
+- [实验记录](docs/experiments.md) · 训练曲线、历史对照、失败方案与工程经验
+- [阅读路线](docs/reading.md) · 信息论、离散扩散、表征学习与流匹配

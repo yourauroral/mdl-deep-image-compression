@@ -13,15 +13,11 @@ Fused Cross-Entropy + z-loss Triton Kernel 单元测试 — forward + backward �
 import pytest
 import torch
 import torch.nn.functional as F
-import math
-import sys
-import os
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q"]))
 
 from mdlic.ops.fused_ce_zloss import fused_cross_entropy_zloss
-
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton kernel requires CUDA")
 
 
 # ── PyTorch 参考实现 ────────────────────────────────────────────
@@ -67,7 +63,7 @@ TOLERANCES = {
 class TestFusedCEZLoss:
     """Fused CE+z-loss vs PyTorch 参考实现"""
 
-    def test_forward_ce(self, M, V):
+    def test_forward(self, M, V):
         """CE loss 前向 allclose"""
         torch.manual_seed(42)
         logits = torch.randn(M, V, device="cuda", dtype=torch.float32)
@@ -77,16 +73,6 @@ class TestFusedCEZLoss:
         ce_ref, z_ref = ce_zloss_ref(logits, targets, z_loss_weight=1e-4)
 
         torch.testing.assert_close(ce_fused, ce_ref, **TOLERANCES["ce_loss"])
-
-    def test_forward_zloss(self, M, V):
-        """z-loss 前向 allclose"""
-        torch.manual_seed(42)
-        logits = torch.randn(M, V, device="cuda", dtype=torch.float32)
-        targets = torch.randint(0, V, (M,), device="cuda")
-
-        ce_fused, z_fused = fused_cross_entropy_zloss(logits, targets, z_loss_weight=1e-4)
-        ce_ref, z_ref = ce_zloss_ref(logits, targets, z_loss_weight=1e-4)
-
         torch.testing.assert_close(z_fused, z_ref, **TOLERANCES["z_loss"])
 
     @pytest.mark.parametrize("z_weight", Z_LOSS_WEIGHTS,
@@ -158,33 +144,3 @@ class TestFusedCEZLossEdgeCases:
 
         # 大 logits 下 numerical stability 很重要
         torch.testing.assert_close(ce_fused, ce_ref, atol=1e-3, rtol=1e-3)
-
-
-if __name__ == "__main__":
-    print("=== Fused CE + z-loss Unit Test ===\n")
-    passed = 0
-    total = 0
-    for M, V in SHAPES:
-        total += 1
-        try:
-            torch.manual_seed(42)
-            logits = torch.randn(M, V, device="cuda")
-            targets = torch.randint(0, V, (M,), device="cuda")
-            ce_f, z_f = fused_cross_entropy_zloss(logits, targets)
-            ce_r, z_r = ce_zloss_ref(logits, targets)
-            torch.testing.assert_close(ce_f, ce_r, atol=1e-5, rtol=1e-5)
-            torch.testing.assert_close(z_f, z_r, atol=1e-4, rtol=1e-4)
-            passed += 1
-        except Exception as e:
-            print(f"  FAIL ({M},{V}): {e}")
-    print(f"Forward: {passed}/{total} passed")
-
-    # backward 快速验证
-    logits = torch.randn(16, 256, device="cuda", requires_grad=True)
-    targets = torch.randint(0, 256, (16,), device="cuda")
-    ce, z = fused_cross_entropy_zloss(logits, targets, z_loss_weight=1e-4)
-    loss = ce + 1e-4 * z
-    loss.backward()
-    assert logits.grad is not None and logits.grad.isfinite().all()
-    print("Backward: PASSED")
-    print("\nAll quick checks passed!")

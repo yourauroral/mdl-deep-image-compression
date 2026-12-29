@@ -37,7 +37,6 @@ import os
 import sys
 import json
 import argparse
-import yaml
 import math
 import torch
 import torch.nn.functional as F
@@ -45,36 +44,23 @@ import torch.distributed as dist
 import numpy as np
 from contextlib import nullcontext
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from torch.amp import autocast
 from torch.utils.data import DataLoader, Subset
-from mdlic.eval_metrics import (
-    ce_per_image as _ce_per_image_from_logits,
-    per_image_bpd as _per_image_bpd,
-    per_image_rate_components as _per_image_rate_components,
-    tokenize_targets as _tokenize_targets,
-)
-from mdlic.data.evaluation import (
-    evaluation_dataset_record as _evaluation_dataset_record,
-    load_evaluation_dataset as _load_dataset,
-)
+from mdlic.eval_metrics import per_image_rate_components, tokenize_targets
+from mdlic.data.evaluation import evaluation_dataset_record, load_evaluation_dataset
 from mdlic.codec.probability import (
     codec_teacher_forced_score_metadata,
     diagnostic_score_metadata,
 )
 from mdlic.codec.container import make_codec_identity, runtime_fingerprint
 from mdlic.codec.verification import load_verified_roundtrip
-from mdlic.provenance import (
-    git_metadata as _git_metadata,
-    runtime_metadata as _runtime_metadata,
-    sha256_file as _sha256_file,
-)
+from mdlic.provenance import git_metadata, runtime_metadata, sha256_file
 from mdlic.rate import dual_stream_bpd, ideal_stream_bits, single_stream_bpd
-from mdlic.model_factory import build_model_from_config
+from mdlic.model_factory import load_inference_model
 from mdlic.traditional_codecs import codec_metadata, encode_rgb_array, get_codec_spec
-from mdlic.utils import clean_state_dict
+from mdlic.utils import load_config, resolve_amp_dtype
 
 
 # ── 多卡评测（DDP）──
@@ -179,11 +165,6 @@ def _mean_and_sample_std(total: float, square_total: float, count: int):
     return mean, math.sqrt(centered_sum / (count - 1))
 
 
-def _build_from_config(mcfg: dict, device):
-    """根据 model.type 分发到 IGPT / CC-iGPT 构建函数。"""
-    return build_model_from_config(mcfg, device)
-
-
 # ── 学术 Baseline（直接引用论文数字）──
 # 注意: PixelCNN++ / PixelSNAIL 使用 discretized logistic mixture likelihood，
 # 本文使用 categorical CE（vocab=256）。两者都是 bits/dim，物理含义一致。
@@ -194,137 +175,82 @@ ACADEMIC_BASELINES = {
         ("Image Transformer [Parmar 2018]", 2.90),
         ("PixelSNAIL [Chen 2018]", 2.85),
     ],
-    "cifar100": [
-        # CIFAR-100 上这些方法没有公开报告的 bits/dim
-        # 仅展示本文结果
-    ],
 }
 
 
 @torch.no_grad()
+def _evaluate_batches(loader, device, score_batch, *, desc, collect_per_image, extras):
+    """Aggregate per-image moments and optional records across disjoint rank shards."""
+    batch_means = []
+    records = []
+    sample_ids = _ordered_sample_ids(loader) if collect_per_image else None
+    totals = dict(wsum=0.0, sqsum=0.0, n=0, ce_c=0.0, ce_f=0.0, alpha=0.0)
+    has_coarse = False
+
+    for batch in _progress(loader, desc):
+        x = batch[0] if isinstance(batch, (tuple, list)) else batch
+        components, alpha = score_batch(x.to(device))
+        bpd = components["bpd"]
+        batch_means.append(bpd.mean().item())
+        totals["wsum"] += bpd.double().sum().item()
+        totals["sqsum"] += bpd.double().square().sum().item()
+        if "ce_coarse" in components:
+            has_coarse = True
+            totals["ce_c"] += components["ce_coarse"].double().sum().item()
+            totals["ce_f"] += components["ce_fine"].double().sum().item()
+            totals["alpha"] += alpha * len(x)
+        if collect_per_image:
+            start = totals["n"]
+            records.extend(
+                {"sample_id": sample_id, "ideal_model_bpd": value}
+                for sample_id, value in zip(sample_ids[start:start + len(x)], bpd.tolist())
+            )
+        totals["n"] += len(x)
+
+    agg = _dist_reduce_sum(totals)
+    count = int(agg["n"])
+    mean, std = _mean_and_sample_std(agg["wsum"], agg["sqsum"], count)
+    if has_coarse:
+        extras.update(ce_coarse=agg["ce_c"] / count, ce_fine=agg["ce_f"] / count,
+                      ctx_alpha=agg["alpha"] / count)
+    if collect_per_image:
+        if _is_dist():
+            gathered = [None] * dist.get_world_size()
+            dist.all_gather_object(gathered, records)
+            records = [row for part in gathered for row in part]
+            records.sort(key=lambda row: row["sample_id"])
+        extras["per_image_records"] = records
+        extras["per_image_bpd"] = [row["ideal_model_bpd"] for row in records]
+    return mean, std, batch_means, extras
+
+
 def evaluate_model(model, loader, device, amp_dtype=None, tta_hflip: bool = False,
-                   collect_per_image: bool = False,
-                   codec_numerics: bool = False):
-    """
-    评估模型在数据集上的 bits/dim (bpd)。
-
-    返回:
-      bpd_mean: float — 平均 bpd
-      bpd_std:  float — 真正的 per-image bpd 标准差
-      bpd_list: list[float] — 每个 batch 的 bpd（保留供 caller 自定义聚合）
-      extras:   dict — 可选的额外字段（CC-iGPT 时含 ce_coarse / ce_fine / ctx_alpha；
-                collect_per_image=True 时含 per_image_bpd）
-
-    TTA (Test-Time Augmentation):
-      tta_hflip=True 时对每张图同时跑 x 与 hflip(x) 两次 forward，取 bpd 均值。
-      hflip(x) 的 -log p 仍是 H(X) 的合法上界（hflip 在 RGB-bit-exact 域是确定函数），
-      平均能降低估计方差。Ref: Sparse Transformer (Child 2019, §4.2) 采用类似 ensemble.
-    """
+                   collect_per_image: bool = False, codec_numerics: bool = False):
+    """Return mean bpd, per-image sample std, batch means and optional diagnostics."""
     if codec_numerics and amp_dtype is not None:
         raise ValueError("codec_numerics requires autocast to be disabled")
     model.eval()
-    bpd_per_batch = []
-    bpd_weighted_sum = 0.0
-    bpd_sq_weighted_sum = 0.0
-    per_image_bpd = []
-    per_image_records = []
-    sample_ids = _ordered_sample_ids(loader)
-    sample_cursor = 0
-    n_total = 0
-    use_amp = amp_dtype is not None and device.type == 'cuda'
+    use_amp = amp_dtype is not None and device.type == "cuda"
 
-    # CC-iGPT 额外聚合 CE_c / CE_f / α。is_ccigpt 由 forward 输出 keys 推断，
-    # 不依赖 isinstance（DDP wrap 后 model 是 DDP 而非 CCIGPT）。
-    is_ccigpt = False
-    ce_c_sum = ce_f_sum = alpha_sum = 0.0
-
-    for batch in _progress(loader, "eval"):
-        if isinstance(batch, (list, tuple)):
-            x = batch[0]
-        else:
-            x = batch
-        x = x.to(device)
-        B = x.shape[0]
-
-        with autocast(device_type="cuda", dtype=amp_dtype) if use_amp else nullcontext():
+    def score_batch(x):
+        with autocast("cuda", dtype=amp_dtype) if use_amp else nullcontext():
             out = model(x)
+            components = per_image_rate_components(model, x, out, codec_numerics=codec_numerics)
+            alpha = out.get("ctx_alpha")
             if tta_hflip:
-                out_flip = model(torch.flip(x, dims=[-1]))
-            components = _per_image_rate_components(
-                model, x, out, codec_numerics=codec_numerics,
-            )
-            bpd_img = components["bpd"]
-            if tta_hflip:
-                components_flip = _per_image_rate_components(
-                    model, torch.flip(x, dims=[-1]), out_flip,
-                    codec_numerics=codec_numerics,
+                flipped = x.flip(-1)
+                other = per_image_rate_components(
+                    model, flipped, model(flipped), codec_numerics=codec_numerics,
                 )
-                bpd_img = (bpd_img + components_flip["bpd"]) * 0.5
+                components = {k: (v + other[k]) * 0.5 for k, v in components.items()}
+        return components, alpha.item() if alpha is not None else 0.0
 
-        bpd_val = bpd_img.mean().item()
-        bpd_per_batch.append(bpd_val)
-        bpd_weighted_sum += bpd_img.double().sum().item()
-        bpd_sq_weighted_sum += bpd_img.double().square().sum().item()
-        n_total += B
-        if collect_per_image:
-            values = bpd_img.detach().cpu().tolist()
-            ids = sample_ids[sample_cursor:sample_cursor + B]
-            per_image_bpd.extend(values)
-            per_image_records.extend(
-                {"sample_id": int(sample_id), "ideal_model_bpd": float(value)}
-                for sample_id, value in zip(ids, values)
-            )
-        sample_cursor += B
-
-        if "ce_coarse" in components:
-            is_ccigpt = True
-            ce_c_img = components["ce_coarse"]
-            ce_f_img = components["ce_fine"]
-            if tta_hflip:
-                ce_c_img = (ce_c_img + components_flip["ce_coarse"]) * 0.5
-                ce_f_img = (ce_f_img + components_flip["ce_fine"]) * 0.5
-            ce_c_sum += ce_c_img.double().sum().item()
-            ce_f_sum += ce_f_img.double().sum().item()
-            if "ctx_alpha" in out and out["ctx_alpha"] is not None:
-                alpha_sum += out["ctx_alpha"].item() * B
-
-    # 逐图一阶/二阶矩：batch size 和 DDP 分片只改变浮点求和顺序，不改变统计口径。
-    agg = _dist_reduce_sum({
-        "wsum": bpd_weighted_sum,
-        "sqsum": bpd_sq_weighted_sum,
-        "n": n_total,
-        "ce_c": ce_c_sum,
-        "ce_f": ce_f_sum,
-        "alpha": alpha_sum,
-    })
-    n_global = agg["n"]
-    bpd_mean, bpd_std = _mean_and_sample_std(
-        agg["wsum"], agg["sqsum"], int(n_global),
+    numerics = (codec_teacher_forced_score_metadata() if codec_numerics
+                else diagnostic_score_metadata(amp_dtype))
+    return _evaluate_batches(
+        loader, device, score_batch, desc="eval", collect_per_image=collect_per_image,
+        extras={"score_numerics": numerics},
     )
-
-    extras = {
-        "score_numerics": (
-            codec_teacher_forced_score_metadata()
-            if codec_numerics
-            else diagnostic_score_metadata(amp_dtype)
-        ),
-    }
-    if is_ccigpt:
-        extras["ce_coarse"] = agg["ce_c"] / n_global
-        extras["ce_fine"] = agg["ce_f"] / n_global
-        extras["ctx_alpha"] = agg["alpha"] / n_global
-    if collect_per_image:
-        # 分布式：跨 rank gather 各自子集的 per-image 列表拼成全集（顺序不保证，但
-        # per-image 统计是顺序无关的 mean/std/CI，无影响）。单卡时直接用本地列表。
-        if _is_dist():
-            gathered = [None] * dist.get_world_size()
-            dist.all_gather_object(gathered, per_image_records)
-            per_image_records = [v for part in gathered for v in part]
-            per_image_records.sort(key=lambda row: row["sample_id"])
-            per_image_bpd = [row["ideal_model_bpd"] for row in per_image_records]
-        extras["per_image_bpd"] = per_image_bpd
-        extras["per_image_records"] = per_image_records
-    return bpd_mean, bpd_std, bpd_per_batch, extras
 
 
 def _ensemble_log_probs(log_probs_stack: list[torch.Tensor]) -> torch.Tensor:
@@ -335,6 +261,73 @@ def _ensemble_log_probs(log_probs_stack: list[torch.Tensor]) -> torch.Tensor:
     return torch.logsumexp(stacked, dim=0) - math.log(stacked.size(0))
 
 
+def _mixture_nll(log_probs, images):
+    targets = tokenize_targets(images)
+    mixture = _ensemble_log_probs(log_probs)
+    return -mixture.gather(-1, targets.unsqueeze(-1)).squeeze(-1).mean(dim=1)
+
+
+def evaluate_ensemble(models, loader, device, amp_dtype=None,
+                      tta_hflip: bool = False, collect_per_image: bool = False):
+    """Mix token probabilities per stream. Horizontal flip is diagnostic only."""
+    for model in models:
+        model.eval()
+    use_amp = amp_dtype is not None and device.type == "cuda"
+
+    def forward(x_in):
+        """Return per-image coarse/fine NLL under the probability mixture."""
+        fine_log_probs = []
+        coarse_log_probs = []
+        alpha_local = []
+        for m in models:
+            amp_ctx = autocast(device_type="cuda", dtype=amp_dtype) if use_amp else nullcontext()
+            with amp_ctx:
+                out = m(x_in)
+            if out.get("logits") is None:
+                raise RuntimeError(
+                    "ensemble 评测要求 forward 返回 logits（softmax 路径）"
+                )
+            fine_log_probs.append(F.log_softmax(out["logits"].float(), dim=-1))
+            if "ce_loss_coarse" in out and out["ce_loss_coarse"] is not None:
+                if out.get("logits_coarse") is None:
+                    raise RuntimeError(
+                        "CC-iGPT ensemble 需要 logits_coarse 才能对 coarse 概率做 mixture"
+                    )
+                coarse_log_probs.append(
+                    F.log_softmax(out["logits_coarse"].float(), dim=-1)
+                )
+                if "ctx_alpha" in out and out["ctx_alpha"] is not None:
+                    alpha_local.append(out["ctx_alpha"].item())
+
+        ce_f_img = _mixture_nll(fine_log_probs, x_in)
+        ce_c_img = None
+        if coarse_log_probs:
+            x_c = models[0]._coarse_input(x_in.clamp(0, 1).float())
+            ce_c_img = _mixture_nll(coarse_log_probs, x_c)
+        alpha = sum(alpha_local) / len(alpha_local) if alpha_local else 0.0
+        return ce_c_img, ce_f_img, alpha
+
+    def score_batch(x):
+        ce_c, ce_f, alpha = forward(x)
+        # Preserve the diagnostic protocol: average NLL before conversion to bpd.
+        if tta_hflip:
+            other_c, other_f, _ = forward(x.flip(-1))
+            ce_f = (ce_f + other_f) * 0.5
+            if ce_c is not None:
+                if other_c is None:
+                    raise RuntimeError("hflip forward omitted coarse logits for a CC-iGPT ensemble")
+                ce_c = (ce_c + other_c) * 0.5
+        if ce_c is None:
+            return {"bpd": single_stream_bpd(ce_f, models[0].seq_len)}, alpha
+        bpd = dual_stream_bpd(ce_c, models[0].coarse.seq_len, ce_f, models[0].fine.seq_len)
+        return {"bpd": bpd, "ce_coarse": ce_c, "ce_fine": ce_f}, alpha
+
+    return _evaluate_batches(
+        loader, device, score_batch, desc="ensemble", collect_per_image=collect_per_image,
+        extras={"K": len(models), "score_numerics": diagnostic_score_metadata(amp_dtype)},
+    )
+
+
 def _summarize_per_image_bpd(values, bootstrap_samples: int = 1000,
                              seed: int = 0) -> dict:
     """Summarize per-image bpd and optionally estimate a bootstrap CI."""
@@ -343,11 +336,12 @@ def _summarize_per_image_bpd(values, bootstrap_samples: int = 1000,
         raise ValueError("per-image bpd 列表为空")
 
     ddof = 1 if arr.size > 1 else 0
+    std = float(arr.std(ddof=ddof))
     summary = {
         "n": int(arr.size),
         "mean": float(arr.mean()),
-        "std": float(arr.std(ddof=ddof)),
-        "stderr": float(arr.std(ddof=ddof) / math.sqrt(arr.size)),
+        "std": std,
+        "stderr": std / math.sqrt(arr.size),
     }
     if arr.size > 1 and bootstrap_samples > 0:
         rng = np.random.default_rng(seed)
@@ -379,9 +373,8 @@ def _codec_roundtrip_attachment(
     path: str | None,
     *,
     config: dict,
-    config_path: str,
-    checkpoint_paths,
-    model_type: str,
+    config_sha256: str,
+    checkpoints: list[dict],
     codec_protocol_supported: bool,
     dataset_fingerprint_sha256: str,
     device,
@@ -397,12 +390,12 @@ def _codec_roundtrip_attachment(
                 "attach --codec_verification_json to record subset roundtrip evidence"
             ),
         }
-    checkpoint_paths = list(checkpoint_paths)
-    if not codec_protocol_supported or len(checkpoint_paths) != 1:
+    if not codec_protocol_supported or len(checkpoints) != 1:
         raise ValueError(
             "codec verification can only attach to a supported single-checkpoint protocol"
         )
-    checkpoint_sha256 = _sha256_file(checkpoint_paths[0])
+    checkpoint_sha256 = checkpoints[0]["sha256"]
+    model_type = config["model"].get("type", "igpt")
     identity = make_codec_identity(
         model_type=model_type,
         model_config=config["model"],
@@ -411,7 +404,7 @@ def _codec_roundtrip_attachment(
     )
     return load_verified_roundtrip(
         path,
-        expected_config_sha256=_sha256_file(config_path),
+        expected_config_sha256=config_sha256,
         expected_checkpoint_sha256=checkpoint_sha256,
         expected_model_type=model_type,
         expected_codec_identity=identity,
@@ -460,10 +453,11 @@ def _write_result_manifest(
         protocol += "_with_hflip_diagnostic"
 
     config_abs = os.path.abspath(args.config)
+    config_sha256 = sha256_file(config_abs)
     checkpoints = [
         {
             "path": os.path.abspath(checkpoint_path),
-            "sha256": _sha256_file(checkpoint_path),
+            "sha256": sha256_file(checkpoint_path),
         }
         for checkpoint_path in checkpoint_paths
     ]
@@ -514,9 +508,8 @@ def _write_result_manifest(
     roundtrip = _codec_roundtrip_attachment(
         getattr(args, "codec_verification_json", None),
         config=config,
-        config_path=config_abs,
-        checkpoint_paths=checkpoint_paths,
-        model_type=config["model"].get("type", "igpt"),
+        config_sha256=config_sha256,
+        checkpoints=checkpoints,
         codec_protocol_supported=codec_supported,
         dataset_fingerprint_sha256=dataset_metadata["fingerprint_sha256"],
         device=device,
@@ -546,10 +539,10 @@ def _write_result_manifest(
             "batch_size_per_rank": getattr(args, "batch_size", None),
             "dataloader_workers_per_rank": 2,
         },
-        "git": _git_metadata(),
+        "git": git_metadata(),
         "config": {
             "path": config_abs,
-            "sha256": _sha256_file(config_abs),
+            "sha256": config_sha256,
             "model_type": config["model"].get("type", "igpt"),
         },
         "checkpoints": checkpoints,
@@ -575,7 +568,7 @@ def _write_result_manifest(
             "per_image_summary": summary,
             **metric_components,
         },
-        "runtime": _runtime_metadata(device),
+        "runtime": runtime_metadata(device),
         "per_image": extras.get("per_image_records", []),
     }
     if traditional_codecs:
@@ -610,159 +603,6 @@ def _current_codec_protocol_support(
     if not probability_numerics_match:
         return False, "score does not use the codec's fp32-logits/fp64-softmax numerics"
     return True, "current codec implements single-checkpoint raster AR without TTA"
-
-
-@torch.no_grad()
-def evaluate_ensemble(models, loader, device, amp_dtype=None,
-                      tta_hflip: bool = False,
-                      collect_per_image: bool = False):
-    """Evaluate a per-token probability-mixture ensemble.
-
-    Fine and coarse streams both use ``mean_k p_k(token | prefix)``.  This is
-    a normalized autoregressive distribution when TTA is disabled.  Horizontal
-    flip averaging remains a diagnostic score because the current codec does
-    not define a corresponding decodable protocol.
-    """
-    for m in models:
-        m.eval()
-
-    bpd_per_batch = []
-    bpd_weighted_sum = 0.0
-    bpd_sq_weighted_sum = 0.0
-    per_image_bpd = []
-    per_image_records = []
-    sample_ids = _ordered_sample_ids(loader)
-    sample_cursor = 0
-    n_total = 0
-    use_amp = amp_dtype is not None and device.type == 'cuda'
-    K = len(models)
-
-    is_ccigpt = False
-    ce_c_sum = ce_f_sum = alpha_sum = 0.0
-
-    def _ensemble_forward(x_in):
-        """Return per-image coarse/fine NLL under the probability mixture."""
-        fine_log_probs = []
-        coarse_log_probs = []
-        alpha_local = []
-        for m in models:
-            amp_ctx = autocast(device_type="cuda", dtype=amp_dtype) if use_amp else nullcontext()
-            with amp_ctx:
-                out = m(x_in)
-            if out.get("logits") is None:
-                raise RuntimeError(
-                    "ensemble 评测要求 forward 返回 logits（softmax 路径）"
-                )
-            fine_log_probs.append(F.log_softmax(out["logits"].float(), dim=-1))
-            if "ce_loss_coarse" in out and out["ce_loss_coarse"] is not None:
-                if out.get("logits_coarse") is None:
-                    raise RuntimeError(
-                        "CC-iGPT ensemble 需要 logits_coarse 才能对 coarse 概率做 mixture"
-                    )
-                coarse_log_probs.append(
-                    F.log_softmax(out["logits_coarse"].float(), dim=-1)
-                )
-                if "ctx_alpha" in out and out["ctx_alpha"] is not None:
-                    alpha_local.append(out["ctx_alpha"].item())
-
-        target_f = _tokenize_targets(x_in)
-        log_probs_f = _ensemble_log_probs(fine_log_probs)
-        ce_f_img = -log_probs_f.gather(
-            -1, target_f.unsqueeze(-1)
-        ).squeeze(-1).mean(dim=1)
-
-        ce_c_img = None
-        if coarse_log_probs:
-            x_c = models[0]._coarse_input(x_in.clamp(0, 1).to(torch.float32))
-            target_c = _tokenize_targets(x_c)
-            log_probs_c = _ensemble_log_probs(coarse_log_probs)
-            ce_c_img = -log_probs_c.gather(
-                -1, target_c.unsqueeze(-1)
-            ).squeeze(-1).mean(dim=1)
-        return ce_c_img, ce_f_img, alpha_local
-
-    for batch in _progress(loader, "ensemble"):
-        x = batch[0] if isinstance(batch, (list, tuple)) else batch
-        x = x.to(device)
-        B = x.size(0)
-
-        ce_c_img, ce_f_img, alpha_x = _ensemble_forward(x)
-
-        if tta_hflip:
-            x_flip = torch.flip(x, dims=[-1])
-            ce_c_flip, ce_f_flip, _ = _ensemble_forward(x_flip)
-            ce_f_img = (ce_f_img + ce_f_flip) * 0.5
-            if ce_c_img is not None:
-                if ce_c_flip is None:
-                    raise RuntimeError(
-                        "hflip forward omitted coarse logits for a CC-iGPT ensemble"
-                    )
-                ce_c_img = (ce_c_img + ce_c_flip) * 0.5
-
-        ce_fine_val = ce_f_img.mean().item()
-
-        if ce_c_img is not None:
-            is_ccigpt = True
-            ce_coarse_val = ce_c_img.mean().item()
-            N_c = models[0].coarse.seq_len
-            N_f = models[0].fine.seq_len
-            bpd_img = dual_stream_bpd(ce_c_img, N_c, ce_f_img, N_f)
-            ce_c_sum += ce_c_img.double().sum().item()
-            ce_f_sum += ce_f_img.double().sum().item()
-            if alpha_x:
-                alpha_sum += (sum(alpha_x) / len(alpha_x)) * B
-        else:
-            bpd_img = single_stream_bpd(ce_f_img, models[0].seq_len)
-
-        bpd_val = bpd_img.mean().item()
-        bpd_per_batch.append(bpd_val)
-        bpd_weighted_sum += bpd_img.double().sum().item()
-        bpd_sq_weighted_sum += bpd_img.double().square().sum().item()
-        n_total += B
-        if collect_per_image:
-            values = bpd_img.detach().cpu().tolist()
-            ids = sample_ids[sample_cursor:sample_cursor + B]
-            per_image_bpd.extend(values)
-            per_image_records.extend(
-                {"sample_id": int(sample_id), "ideal_model_bpd": float(value)}
-                for sample_id, value in zip(ids, values)
-            )
-        sample_cursor += B
-
-    # 逐图一阶/二阶矩在 batch size 与 DDP 分片变化时保持同一统计口径。
-    agg = _dist_reduce_sum({
-        "wsum": bpd_weighted_sum,
-        "sqsum": bpd_sq_weighted_sum,
-        "n": n_total,
-        "ce_c": ce_c_sum,
-        "ce_f": ce_f_sum,
-        "alpha": alpha_sum,
-    })
-    n_global = agg["n"]
-    bpd_mean, bpd_std = _mean_and_sample_std(
-        agg["wsum"], agg["sqsum"], int(n_global),
-    )
-
-    extras = {
-        "K": K,
-        "score_numerics": diagnostic_score_metadata(amp_dtype),
-    }
-    if is_ccigpt:
-        extras["ce_coarse"] = agg["ce_c"] / n_global
-        extras["ce_fine"] = agg["ce_f"] / n_global
-        extras["ctx_alpha"] = agg["alpha"] / n_global
-    if collect_per_image:
-        if _is_dist():
-            gathered = [None] * dist.get_world_size()
-            dist.all_gather_object(gathered, per_image_records)
-            per_image_records = [v for part in gathered for v in part]
-            per_image_records.sort(key=lambda row: row["sample_id"])
-            per_image_bpd = [row["ideal_model_bpd"] for row in per_image_records]
-        extras["per_image_bpd"] = per_image_bpd
-        extras["per_image_records"] = per_image_records
-    return bpd_mean, bpd_std, bpd_per_batch, extras
-
-
 
 
 def compute_traditional_bpd(dataset, method="png", *, return_details=False):
@@ -850,81 +690,61 @@ def print_results_table(dataset_name, model_bpd, model_std,
     print()
 
 
-def _load_checkpoint(model, ckpt_path, device):
-    """加载 checkpoint（支持完整 ckpt 和纯 state_dict）。
-
-    透明剥 `module.` / `_orig_mod.` 前缀并过滤遗留 persistent=False buffer
-    (如 RoPE inv_freq)，兼容历史 DDP / torch.compile ckpt。
-    """
-    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
-    if 'model_state_dict' in ckpt:
-        model.load_state_dict(clean_state_dict(ckpt['model_state_dict']))
-        epoch = ckpt.get('epoch', '?')
-        return epoch
-    else:
-        model.load_state_dict(clean_state_dict(ckpt))
-        return '?'
+def _evaluation_loader(config, batch_size):
+    dataset, name = load_evaluation_dataset(config)
+    loader = DataLoader(_shard_dataset(dataset), batch_size=batch_size, shuffle=False,
+                        num_workers=2, pin_memory=True)
+    print(f"Dataset: {name} test ({len(dataset)} images)")
+    return dataset, name, loader
 
 
-def _get_amp_dtype(config):
-    """从 config 获取 AMP dtype，与 train.py 保持同口径。
+def cmd_evaluate(args, config, device):
+    """Run one checkpoint or a diagnostic mixture and write the same report format."""
+    paths = [args.checkpoint]
+    if args.ensemble:
+        paths = [p.strip() for p in args.ensemble.split(",") if p.strip()]
+        if len(paths) < 2:
+            raise ValueError(f"--ensemble 至少需要 2 个 ckpt，got {len(paths)}")
 
-    支持 fp16 / bf16 / null / "none" / "fp32" 五档；后三档表示走 fp32（amp_dtype=None）。
-    口径漂移会让 evaluate 与训练时精度不一致，导致 bpd 数值不可比。
-    """
-    # 默认 fp16 与 train.py:594 同口径；若 yaml 省略 amp_dtype，evaluate 与训练
-    # 走完全相同的精度路径，避免 logits 接近 logsumexp 边界时 bpd 数值不可比。
-    amp_cfg = config["train"].get("amp_dtype", "fp16")
-    if amp_cfg in (None, "none", "fp32"):
-        return None, str(amp_cfg)
-    if amp_cfg == "bf16":
-        return torch.bfloat16, "bf16"
-    if amp_cfg == "fp16":
-        return torch.float16, "fp16"
-    raise ValueError(
-        f"未知 train.amp_dtype: '{amp_cfg}'，支持 fp16/bf16/null/none/fp32"
-    )
-
-
-def cmd_single(args, config, device):
-    """单模型评测"""
-    test_dataset, dataset_name = _load_dataset(config)
-    shard = _shard_dataset(test_dataset)
-    test_loader = DataLoader(shard, batch_size=args.batch_size,
-                             shuffle=False, num_workers=2, pin_memory=True)
-    print(f"Dataset: {dataset_name} test ({len(test_dataset)} images)")
-
+    test_dataset, dataset_name, test_loader = _evaluation_loader(config, args.batch_size)
     mcfg = config["model"]
     model_type = mcfg.get("type", "igpt")
-    model = _build_from_config(mcfg, device)
-    epoch = _load_checkpoint(model, args.checkpoint, device)
-    print(f"Loaded checkpoint: epoch {epoch} (model_type={model_type})")
+    models = []
+    for path in paths:
+        model, epoch = load_inference_model(mcfg, path, device, weights_only=False)
+        print(f"Loaded {os.path.basename(path)}: epoch {epoch} (model_type={model_type})")
+        models.append(model)
 
-    # 正式单模型、无 TTA 评测与 arithmetic codec 共用 fp32 logits / fp64
-    # softmax 口径。TTA 仍是沿用训练 AMP 的诊断模式。
-    codec_numerics = not args.tta_hflip
+    # Only single-checkpoint, no-TTA runs use codec-aligned fp32/fp64 probabilities.
+    codec_numerics = not args.ensemble and not args.tta_hflip
     if codec_numerics:
-        amp_dtype, amp_dtype_str = (
-            None,
-            "fp32 logits + fp64 softmax (teacher-forced codec numerics)",
-        )
+        amp_dtype = None
+        precision = "fp32 logits + fp64 softmax (teacher-forced codec numerics)"
     else:
-        amp_dtype, amp_dtype_str = _get_amp_dtype(config)
+        precision = config["train"].get("amp_dtype", "fp16")
+        amp_dtype = resolve_amp_dtype(precision)
+    print(f"\n评测中... (AMP: {precision}, TTA hflip: {args.tta_hflip}, K={len(models)})")
+    options = dict(
+        amp_dtype=amp_dtype, tta_hflip=args.tta_hflip,
+        collect_per_image=bool(args.per_image_stats or args.per_image_json or args.result_json),
+    )
+    if args.ensemble:
+        result = evaluate_ensemble(models, test_loader, device, **options)
+        label = f"{model_type.upper()} ensemble (K={len(models)}, Ours)"
+    else:
+        result = evaluate_model(models[0], test_loader, device,
+                                codec_numerics=codec_numerics, **options)
+        label = f"{model_type.upper()} (Ours)"
 
-    # 基本 bits/dim 评测
-    print(f"\n评测中... (AMP: {amp_dtype_str}, TTA hflip: {args.tta_hflip})")
-    collect_per_image = bool(
-        args.per_image_stats or args.per_image_json or args.result_json
-    )
-    bpd_mean, bpd_std, _, extras = evaluate_model(
-        model, test_loader, device,
-        amp_dtype=amp_dtype,
-        tta_hflip=args.tta_hflip,
-        collect_per_image=collect_per_image,
-        codec_numerics=codec_numerics,
-    )
-    print(f"{model_type.upper()} bits/dim: {bpd_mean:.4f} ± {bpd_std:.4f}")
-    if collect_per_image:
+    # All ranks already have the gathered records. Bootstrap and write files only once.
+    if _is_dist() and dist.get_rank() != 0:
+        return
+    bpd_mean, bpd_std, _, extras = result
+    print(f"{label} bits/dim: {bpd_mean:.4f} ± {bpd_std:.4f}")
+    if args.tta_hflip:
+        print("  注意：hflip 是诊断 NLL；当前 MDLC codec 未实现对应的可解码协议。")
+    summary = {}
+    if options["collect_per_image"]:
         per_image = extras["per_image_bpd"]
         summary = _summarize_per_image_bpd(
             per_image,
@@ -938,72 +758,51 @@ def cmd_single(args, config, device):
             f"mean={summary['mean']:.4f}, std={summary['std']:.4f}, "
             f"stderr={summary['stderr']:.5f}{ci_str}"
         )
-        if args.per_image_json and (not _is_dist() or dist.get_rank() == 0):
-            # 只 rank0 落盘：DDP 下各 rank 经 all_gather_object 持有相同全集列表，
-            # 若不 gate，N 个进程并发 open('w') 同一路径会交错/损坏 JSON。
+        if args.per_image_json:
             _write_per_image_json(
                 args.per_image_json, per_image, summary,
                 records=extras.get("per_image_records"),
             )
-    if extras:
-        # CC-iGPT 多输出 CE_c / CE_f / α，便于诊断 fine 弱 vs coarse overhead 过大
-        if "ce_coarse" in extras:
-            ce_c = extras["ce_coarse"]
-            ce_f = extras["ce_fine"]
-            N_c = model.coarse.seq_len
-            N_f = model.fine.seq_len
-            bpd_c_share = ideal_stream_bits(ce_c, N_c) / N_f
-            bpd_f_share = ideal_stream_bits(ce_f, N_f) / N_f
-            print(f"  CE_coarse = {ce_c:.4f}  → bpd_share = {bpd_c_share:.4f} ({100*bpd_c_share/bpd_mean:.1f}%)")
-            print(f"  CE_fine   = {ce_f:.4f}  → bpd_share = {bpd_f_share:.4f} ({100*bpd_f_share/bpd_mean:.1f}%)")
-            print(f"  ctx_alpha = {extras['ctx_alpha']:.4f}")
+    if "ce_coarse" in extras:
+        fine_length = models[0].fine.seq_len
+        for stream in ("coarse", "fine"):
+            ce = extras[f"ce_{stream}"]
+            length = getattr(models[0], stream).seq_len
+            share = ideal_stream_bits(ce, length) / fine_length
+            print(f"  CE_{stream} = {ce:.4f}  → bpd_share = {share:.4f} ({100*share/bpd_mean:.1f}%)")
+        print(f"  ctx_alpha = {extras['ctx_alpha']:.4f}")
 
-    # 传统方法（可选）
     traditional_results = None
     traditional_manifest = None
-    is_primary_rank = not _is_dist() or dist.get_rank() == 0
-    if args.traditional and is_primary_rank:
+    if args.traditional and not args.ensemble:
         print("\n计算传统方法 bits/dim...")
-        traditional_results = {}
-        traditional_manifest = {}
+        traditional_results, traditional_manifest = {}, {}
+        for method in ("png", "webp"):
+            try:
+                details = compute_traditional_bpd(test_dataset, method=method, return_details=True)
+            except Exception as exc:
+                if method != "webp":
+                    raise
+                print(f"  WebP: 跳过 ({exc})")
+                continue
+            mean, std = details["mean_bpd"], details["std_per_image"]
+            traditional_results[details["display_name"]] = (mean, std)
+            traditional_manifest[method] = details
+            print(f"  {details['display_name']}: {mean:.4f} ± {std:.4f}")
 
-        png = compute_traditional_bpd(
-            test_dataset, method="png", return_details=True,
-        )
-        traditional_results[png["display_name"]] = (
-            png["mean_bpd"], png["std_per_image"],
-        )
-        traditional_manifest["png"] = png
-        print(f"  PNG:  {png['mean_bpd']:.4f} ± {png['std_per_image']:.4f}")
-
-        try:
-            webp = compute_traditional_bpd(
-                test_dataset, method="webp", return_details=True,
-            )
-            traditional_results[webp["display_name"]] = (
-                webp["mean_bpd"], webp["std_per_image"],
-            )
-            traditional_manifest["webp"] = webp
-            print(f"  WebP: {webp['mean_bpd']:.4f} ± {webp['std_per_image']:.4f}")
-        except Exception as e:
-            print(f"  WebP: 跳过 ({e})")
-
-    if is_primary_rank:
-        print_results_table(dataset_name, bpd_mean, bpd_std,
-                            traditional_results,
-                            model_label=f"{model_type.upper()} (Ours)")
-    if args.result_json and is_primary_rank:
+    print_results_table(dataset_name, bpd_mean, bpd_std, traditional_results, model_label=label)
+    if args.result_json:
         _write_result_manifest(
             args.result_json,
             args=args,
             config=config,
             dataset_name=dataset_name,
             dataset_size=len(test_dataset),
-            dataset_metadata=_evaluation_dataset_record(
+            dataset_metadata=evaluation_dataset_record(
                 test_dataset, dataset_name, config,
             ),
-            models=[model],
-            checkpoint_paths=[args.checkpoint],
+            models=models,
+            checkpoint_paths=paths,
             bpd_mean=bpd_mean,
             bpd_std=bpd_std,
             summary=summary,
@@ -1015,13 +814,8 @@ def cmd_single(args, config, device):
 
 def cmd_swa(args, config, device):
     """SWA vs best checkpoint 对比评测"""
-    test_dataset, _ = _load_dataset(config)
-    shard = _shard_dataset(test_dataset)
-    test_loader = DataLoader(shard, batch_size=args.batch_size,
-                             shuffle=False, num_workers=2, pin_memory=True)
-
-    mcfg = config["model"]
-    amp_dtype, _ = _get_amp_dtype(config)
+    _, _, test_loader = _evaluation_loader(config, args.batch_size)
+    amp_dtype = resolve_amp_dtype(config["train"].get("amp_dtype", "fp16"))
 
     # best.pth
     ckpt_dir = os.path.dirname(args.checkpoint)
@@ -1033,22 +827,16 @@ def cmd_swa(args, config, device):
         print("请确保训练时启用了 SWA (train.swa.enabled=true)")
         return
 
-    # 评测 best
-    model = _build_from_config(mcfg, device)
-    _load_checkpoint(model, best_path, device)
-    bpd_best, std_best, _, _ = evaluate_model(model, test_loader, device,
-                                                amp_dtype=amp_dtype,
-                                                tta_hflip=args.tta_hflip)
-    print(f"best.pth  bits/dim: {bpd_best:.4f} ± {std_best:.4f}")
+    def evaluate_checkpoint(path):
+        model, _ = load_inference_model(config["model"], path, device, weights_only=False)
+        mean, std, _, _ = evaluate_model(
+            model, test_loader, device, amp_dtype=amp_dtype, tta_hflip=args.tta_hflip,
+        )
+        print(f"{os.path.basename(path)} bits/dim: {mean:.4f} ± {std:.4f}")
+        return mean, std
 
-    # 评测 swa
-    model = _build_from_config(mcfg, device)
-    _load_checkpoint(model, swa_path, device)
-    bpd_swa, std_swa, _, _ = evaluate_model(model, test_loader, device,
-                                               amp_dtype=amp_dtype,
-                                               tta_hflip=args.tta_hflip)
-    print(f"swa.pth   bits/dim: {bpd_swa:.4f} ± {std_swa:.4f}")
-
+    bpd_best, std_best = evaluate_checkpoint(best_path)
+    bpd_swa, std_swa = evaluate_checkpoint(swa_path)
     delta = bpd_swa - bpd_best
     print(f"\nΔ(bits/dim) (SWA - best): {delta:+.4f}")
 
@@ -1060,95 +848,6 @@ def cmd_swa(args, config, device):
     note = "SWA 更优" if delta < 0 else "best 更优"
     print(f"| swa.pth  | {bpd_swa:.4f} ± {std_swa:.4f} | {delta_str} ({note}) |")
     print()
-
-
-def cmd_ensemble(args, config, device):
-    """多 ckpt probability-mixture ensemble 评测（best/swa/ema 等同源平滑组合）。"""
-    test_dataset, dataset_name = _load_dataset(config)
-    shard = _shard_dataset(test_dataset)
-    test_loader = DataLoader(shard, batch_size=args.batch_size,
-                             shuffle=False, num_workers=2, pin_memory=True)
-    print(f"Dataset: {dataset_name} test ({len(test_dataset)} images)")
-
-    ckpt_paths = [p.strip() for p in args.ensemble.split(',') if p.strip()]
-    if len(ckpt_paths) < 2:
-        raise ValueError(
-            f"--ensemble 至少需要 2 个 ckpt，got {len(ckpt_paths)}"
-        )
-
-    mcfg = config["model"]
-    model_type = mcfg.get("type", "igpt")
-    amp_dtype, amp_dtype_str = _get_amp_dtype(config)
-
-    print(f"Loading {len(ckpt_paths)} ckpts for ensemble...")
-    models = []
-    for path in ckpt_paths:
-        m = _build_from_config(mcfg, device)
-        epoch = _load_checkpoint(m, path, device)
-        print(f"  {os.path.basename(path)} (epoch {epoch})")
-        models.append(m)
-
-    print(f"\n评测中... (AMP: {amp_dtype_str}, TTA hflip: {args.tta_hflip}, K={len(models)})")
-    collect_per_image = bool(
-        args.per_image_stats or args.per_image_json or args.result_json
-    )
-    bpd_mean, bpd_std, _, extras = evaluate_ensemble(
-        models, test_loader, device,
-        amp_dtype=amp_dtype, tta_hflip=args.tta_hflip,
-        collect_per_image=collect_per_image,
-    )
-    print(f"{model_type.upper()} ensemble bits/dim: {bpd_mean:.4f} ± {bpd_std:.4f}")
-    if args.tta_hflip:
-        print("  注意：hflip 是诊断 NLL；当前 MDLC codec 未实现对应的可解码协议。")
-    if collect_per_image:
-        per_image = extras["per_image_bpd"]
-        summary = _summarize_per_image_bpd(
-            per_image,
-            bootstrap_samples=args.bootstrap_samples,
-            seed=args.bootstrap_seed,
-        )
-        ci = summary.get("ci95_bootstrap")
-        ci_str = f", 95% bootstrap CI [{ci[0]:.4f}, {ci[1]:.4f}]" if ci else ""
-        print(
-            "  per-image: "
-            f"mean={summary['mean']:.4f}, std={summary['std']:.4f}, "
-            f"stderr={summary['stderr']:.5f}{ci_str}"
-        )
-        if args.per_image_json and (not _is_dist() or dist.get_rank() == 0):
-            _write_per_image_json(
-                args.per_image_json, per_image, summary,
-                records=extras.get("per_image_records"),
-            )
-    if "ce_coarse" in extras:
-        ce_c, ce_f = extras["ce_coarse"], extras["ce_fine"]
-        N_c = models[0].coarse.seq_len
-        N_f = models[0].fine.seq_len
-        bpd_c_share = ideal_stream_bits(ce_c, N_c) / N_f
-        bpd_f_share = ideal_stream_bits(ce_f, N_f) / N_f
-        print(f"  CE_coarse = {ce_c:.4f}  → bpd_share = {bpd_c_share:.4f} ({100*bpd_c_share/bpd_mean:.1f}%)")
-        print(f"  CE_fine   = {ce_f:.4f}  → bpd_share = {bpd_f_share:.4f} ({100*bpd_f_share/bpd_mean:.1f}%)")
-        print(f"  ctx_alpha = {extras['ctx_alpha']:.4f}  (K-档平均)")
-
-    print_results_table(dataset_name, bpd_mean, bpd_std, None,
-                        model_label=f"{model_type.upper()} ensemble (K={len(models)}, Ours)")
-    if args.result_json and (not _is_dist() or dist.get_rank() == 0):
-        _write_result_manifest(
-            args.result_json,
-            args=args,
-            config=config,
-            dataset_name=dataset_name,
-            dataset_size=len(test_dataset),
-            dataset_metadata=_evaluation_dataset_record(
-                test_dataset, dataset_name, config,
-            ),
-            models=models,
-            checkpoint_paths=ckpt_paths,
-            bpd_mean=bpd_mean,
-            bpd_std=bpd_std,
-            summary=summary,
-            extras=extras,
-            device=device,
-        )
 
 
 def main():
@@ -1236,8 +935,7 @@ experiments/ccigpt_cifar10_s_rgb_ronly_v2/checkpoints/ema.pth \\
     ):
         parser.error("--per_image_json and --result_json must be different files")
 
-    with open(args.config, 'r') as f:
-        config = yaml.safe_load(f)
+    config = load_config(args.config)
     if args.batch_size is None:
         args.batch_size = int(
             config["data"].get(
@@ -1260,13 +958,10 @@ experiments/ccigpt_cifar10_s_rgb_ronly_v2/checkpoints/ema.pth \\
     print(f"Device: {device}" + (f"  [DDP rank {rank}/{world_size}]" if is_dist else ""))
 
     try:
-        # 根据模式分发
-        if args.ensemble:
-            cmd_ensemble(args, config, device)
-        elif args.swa and args.checkpoint:
+        if args.swa and args.checkpoint:
             cmd_swa(args, config, device)
-        elif args.checkpoint:
-            cmd_single(args, config, device)
+        elif args.checkpoint or args.ensemble:
+            cmd_evaluate(args, config, device)
         else:
             parser.error("请指定 --checkpoint 或 --ensemble")
     finally:

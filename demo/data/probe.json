@@ -3,10 +3,27 @@
   "dataset": "CIFAR-10",
   "num_classes": 10,
   "layers": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31],
-  "accuracy": [40.90, 49.71, 52.59, 54.45, 55.77, 57.19, 58.26, 60.33, 61.88, 64.51, 68.22, 70.13, 72.03, 73.59, 75.16, 77.23, 78.41, 78.18, 78.59, 79.33, 78.87, 78.79, 78.85, 78.58, 77.85, 78.02, 77.07, 76.62, 76.95, 76.08, 76.15, 75.84],
-  "best_layer": 19,
-  "best_accuracy": 79.33,
-  "protocol_status": "historical_test_selected",
-  "uncertainty_status": "unavailable_legacy_single_classifier_run",
-  "note": "历史探索曲线：旧脚本使用 test curve 选择 L19，因此 79.33% 不是正式无泄漏结果，也不能把与 iGPT-S 的差值归因于 coarse context。待按 validation 选层、多 classifier seeds、完整 train 重训、最终单层 test 协议重跑。"
+  "accuracy": [42.204, 50.112, 53.900, 55.584, 56.252, 57.980, 59.264, 60.308, 62.168, 64.888, 68.000, 70.332, 72.076, 73.640, 76.200, 77.768, 78.996, 79.596, 80.444, 80.164, 79.880, 79.832, 79.324, 79.348, 78.080, 78.380, 77.756, 77.672, 76.952, 76.580, 76.476, 76.384],
+  "best_layer": 18,
+  "best_accuracy": 78.558,
+  "protocol_status": "formal_validation_selected",
+  "curve_split": "stratified validation subset of training data",
+  "formal_result": {
+    "protocol": "mdlic-linear-probe-v3",
+    "selection_split": "stratified validation subset of training data",
+    "selected_layer": 18,
+    "accuracy": 78.558,
+    "classifier_seed_std": 0.0268,
+    "bootstrap_ci95": [77.7278, 79.3700],
+    "artifact": "results/formal/cifar10/linear_probe_v3_with_ctx.json"
+  },
+  "matched_no_coarse_ctx": {
+    "selected_layer": 15,
+    "accuracy": 70.010,
+    "classifier_seed_std": 0.0539,
+    "bootstrap_ci95": [69.1315, 70.8866],
+    "artifact": "results/formal/cifar10/linear_probe_v3_no_coarse_ctx.json"
+  },
+  "uncertainty_status": "five_classifier_seeds_and_sample_bootstrap",
+  "note": "正式 v3 曲线使用训练集内 validation 选层、5 个 classifier seeds、完整 train 重训和最终单层 test；最终 with-context layer 18 为 78.558%，95% bootstrap CI [77.7278%, 79.3700%]。matched no-context layer 15 为 70.010%。"
 }

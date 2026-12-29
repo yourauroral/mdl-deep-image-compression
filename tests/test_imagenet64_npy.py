@@ -1,14 +1,10 @@
 """ImageNet64Npy unit tests (无需真数据，构造临时 npy)。"""
 import os
-import sys
 import tempfile
 
 import numpy as np
 import pytest
 import torch
-
-project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-sys.path.insert(0, project_root)
 
 from mdlic.data.imagenet64_npy import ImageNet64Npy
 

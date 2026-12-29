@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import math
 
+import torch
+
+from .codec.sequential import detokenize, logits_from_tokens
+
 
 def row_aligned_keep_tokens(
     keep_frac: float,
@@ -35,23 +39,7 @@ def row_aligned_keep_tokens(
     return keep_rows * tokens_per_row
 
 
-def _logits_at(igpt, buffer, coarse_ctx, position):
-    import torch
-
-    with torch.no_grad():
-        hidden, position_ids = igpt._embed_inputs(
-            buffer,
-            coarse_ctx=coarse_ctx,
-        )
-        for block in igpt.blocks:
-            hidden = block(hidden, position_ids=position_ids)
-        logits = igpt.head(hidden[:, position:position + 1, :])
-    return logits.float().squeeze(1)
-
-
 def _sample(logits_row, temperature: float, top_k: int) -> int:
-    import torch
-
     logits = logits_row.squeeze(0).double()
     if temperature <= 0:
         return int(logits.argmax().item())
@@ -63,10 +51,9 @@ def _sample(logits_row, temperature: float, top_k: int) -> int:
     return int(torch.multinomial(probabilities, 1).item())
 
 
+@torch.no_grad()
 def complete_image(model, model_type, image, keep_frac, temperature, top_k, device):
     """Complete one BCHW image and return original, masked, and sampled CHW tensors."""
-    import torch
-
     image = image.to(device).clamp(0, 1).float()
     igpt = model.fine if model_type == "ccigpt" else model
     channels, image_size = igpt.in_channels, igpt.image_size
@@ -80,7 +67,7 @@ def complete_image(model, model_type, image, keep_frac, temperature, top_k, devi
             coarse_tokens = model.coarse._tokenize(coarse_image)
             coarse_ctx = model.ctx_alpha * model._compute_coarse_ctx(coarse_tokens)
 
-        tokens = igpt._tokenize(image).clone()
+        tokens = igpt._tokenize(image)
         keep = row_aligned_keep_tokens(
             keep_frac,
             image_size=image_size,
@@ -88,23 +75,15 @@ def complete_image(model, model_type, image, keep_frac, temperature, top_k, devi
             total_tokens=token_count,
         )
         generated = tokens.clone()
-        buffer = torch.zeros(
-            (1, input_length),
-            dtype=torch.long,
-            device=device,
-        )
+        buffer = torch.zeros((1, input_length), dtype=torch.long, device=device)
+        buffer[:, :keep - 1] = tokens[:, :keep - 1]
         for position in range(keep, token_count):
-            buffer[0, :position] = generated[0, :position]
-            logits = _logits_at(igpt, buffer, coarse_ctx, position - 1)
+            buffer[0, position - 1] = generated[0, position - 1]
+            logits = logits_from_tokens(igpt, buffer, coarse_ctx, position - 1)
             generated[0, position] = _sample(logits, temperature, top_k)
 
-    def detokenize(value):
-        value = value.view(1, image_size, image_size, channels)
-        return value.permute(0, 3, 1, 2).contiguous()[0].to(torch.uint8)
-
-    original = (image.clamp(0, 1) * 255).round().to(torch.uint8)[0]
-    completed = detokenize(generated)
-    masked_tokens = tokens.clone()
-    masked_tokens[0, keep:] = 128
-    masked = detokenize(masked_tokens)
+    original = detokenize(tokens, image_size, channels)
+    completed = detokenize(generated, image_size, channels)
+    masked = original.clone()
+    masked[:, keep // (image_size * channels):] = 128
     return original.cpu(), masked.cpu(), completed.cpu()

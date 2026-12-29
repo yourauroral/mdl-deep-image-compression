@@ -1,7 +1,7 @@
 # Formal evaluation artifacts
 
 This directory is reserved for generated, reviewable result manifests. Do not
-hand-edit result JSON or copy historical log values into it.
+hand-edit result JSON or copy unverified log values into it.
 
 Run the evaluation from the committed source revision on AutoDL:
 
@@ -47,6 +47,12 @@ because a file is present in the output directory; reuse requires the explicit
 Generated `.bin` payloads are intentionally ignored because the JSON records
 their checksums and rate accounting.
 
+Each manifest also stores the source-tree fingerprint captured at execution
+time. That historical snapshot may list one-off preparation or baseline audit
+utilities that were later removed from the live repository; do not edit those
+records to match the current file list, and do not treat the old paths as
+current runtime dependencies.
+
 The committed ImageNet64 teacher-forced manifest currently reports:
 
 | Protocol | Samples | bpd | Per-image std | Bootstrap 95% CI |
@@ -84,10 +90,11 @@ CI [77.7278%, 79.3700%]) and 70.010% without context (layer 15; CI
 
 The probe and ImageNet64 roundtrip manifests record execution commit `74f945`
 with a dirty worktree and a source fingerprint from before the later Triton
-small-head fallback commit. The evaluated production configurations use
-`d_k=64`, so that fallback is not selected; nevertheless, rerun on a clean
-current revision before treating these artifacts as clean-commit release
-evidence.
+small-head fallback commit. This is a provenance qualifier, not a claim that
+the measured values are invalid: the evaluated production configurations use
+`d_k=64`, so that fallback is not selected. The artifacts remain valid records
+of the stated protocol and runtime; a clean-current rerun is optional rather
+than a prerequisite for the CC-MDLM transition.
 
 Traditional PNG/WebP baselines are separate from the model manifests. The
 completed ImageNet64 validation-set run (49,999 images, AutoDL, 2026-08-06)
@@ -101,9 +108,7 @@ reports:
 The manifest is
 [`imagenet64/traditional_codecs_val_full.json`](imagenet64/traditional_codecs_val_full.json).
 The denominator is `H*W*C` and encoded file headers are included. Runtime
-versions are Pillow 10.3.0, zlib 1.2.13, and libwebp 1.3.2. The earlier
-2,000-image prefix diagnostic (PNG 5.718 bpd / WebP 4.640 bpd) remains a
-separate exploratory record. These complete-file rates must not be conflated
+versions are Pillow 10.3.0, zlib 1.2.13, and libwebp 1.3.2. These complete-file rates must not be conflated
 with the CC-iGPT teacher-forced ideal-model NLL, which is not a measured
 arithmetic payload or complete-file rate.
 

@@ -4,101 +4,24 @@ import torch.nn.functional as F
 import math
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
-# Fused RMSNorm Triton kernel（可选）：
-# 将归一化 + 缩放合并为单次 kernel launch，减少 HBM 读写。
-# 若 Triton 不可用（如 CPU 环境），自动回退到下方 PyTorch 实现。
-# Ref: Liger-Kernel arXiv:2410.10989 的 fused pattern（手写实现）。
-try:
-    from ..ops.fused_rms_norm import fused_rms_norm as _fused_rms_norm
-    _USE_FUSED_RMSNORM = True
-except ImportError:
-    _fused_rms_norm = None
-    _USE_FUSED_RMSNORM = False
+from ..ops import (
+    ATTENTION_ALIGNMENT as _TRITON_ATTN_ALIGNMENT,
+    fused_add_rms_norm as _fused_add_rms_norm,
+    fused_apply_rotary_emb as _fused_rope,
+    fused_cross_entropy_zloss,
+    fused_rms_norm as _fused_rms_norm,
+    fused_swiglu as _fused_swiglu,
+    rope_then_flash_attn as _rope_then_flash_attn,
+    triton_attention as _triton_attention,
+)
 
-# Fused SwiGLU Triton kernel（可选）：
-# 将 silu(a) ⊙ b 合并为单次 kernel launch，减少 HBM 读写。
-# Backward 采用 activation recomputation，不存 silu(a) 中间结果。
-# 若 Triton 不可用（如 CPU 环境），自动回退到 F.silu(a) * b。
-# Ref: Liger-Kernel arXiv:2410.10989 的 fused SwiGLU pattern（手写实现）。
-try:
-    from ..ops.fused_swiglu import fused_swiglu as _fused_swiglu
-    _USE_FUSED_SWIGLU = True
-except ImportError:
-    _fused_swiglu = None
-    _USE_FUSED_SWIGLU = False
-
-# Flash Attention Triton kernel（可选）：
-# 手写 Flash Attention v2，将 QK^T 计算、softmax、V 加权合并为一次 kernel launch，
-# 避免 O(N²) 的中间注意力矩阵存储，SRAM 复杂度 O(1)（相对于 seq_len）。
-# 特别适合长序列和 causal mask 场景（自回归语言模型）。
-#
-# 若 Triton 不可用（如 CPU 环境），自动回退到 F.scaled_dot_product_attention
-# （PyTorch >= 2.0 内置 FlashAttention 或 Memory-Efficient Attention 后端）。
-#
-# 参考:
-#   [1] Dao et al., "FlashAttention: Fast and Memory-Efficient Exact Attention
-#       with IO-Awareness," NeurIPS 2022, arXiv:2205.14135.
-#   [2] Dao, "FlashAttention-2: Faster Attention with Better Parallelism and
-#       Work Partitioning," arXiv:2307.08691, 2023.
-#       - Causal backward early termination，2x-4x 加速
-#   [3] Milakov & Gimelshein, "Online normalizer calculation for softmax,"
-#       arXiv:1805.02867, 2018.
-try:
-    from ..ops.flash_attn import (
-        BLOCK_MACRO as _TRITON_ATTN_ALIGNMENT,
-        triton_attention as _triton_attention,
-    )
-    _USE_TRITON_ATTN = True
-except ImportError:
-    _triton_attention = None
-    _TRITON_ATTN_ALIGNMENT = 1
-    _USE_TRITON_ATTN = False
-
-# Fused RoPE Triton kernel（可选）：
-# 将 RoPE 旋转直接应用到 Q/K，避免 rotate_half 等中间张量。
-# 若 Triton 不可用，自动回退到 PyTorch apply_rotary_emb。
-# Ref: Su et al., arXiv:2104.09864; Liger-Kernel arXiv:2410.10989（手写实现）。
-try:
-    from ..ops.fused_rope import fused_apply_rotary_emb as _fused_rope
-    _USE_FUSED_ROPE = True
-except ImportError:
-    _fused_rope = None
-    _USE_FUSED_ROPE = False
-
-# Fused Add+RMSNorm Triton kernel（可选）：
-# 将 OLMo 2 post-norm 中的 residual + RMSNorm(sublayer_out) 合并为单次 kernel launch。
-# 减少一次 HBM 读写。若 Triton 不可用，自动回退到 PyTorch 分步计算。
-# Ref: OLMo 2 arXiv:2501.00656 Section 3.1; Liger-Kernel arXiv:2410.10989（手写实现）。
-try:
-    from ..ops.fused_add_rms_norm import fused_add_rms_norm as _fused_add_rms_norm
-    _USE_FUSED_ADD_RMSNORM = True
-except ImportError:
-    _fused_add_rms_norm = None
-    _USE_FUSED_ADD_RMSNORM = False
-
-# RoPE → Flash Attention pipeline（可选）：
-# 依次调用 out-of-place RoPE 与 Flash Attention 两个 kernel；这是便捷路径，
-# 不是单 kernel fusion，也不会消除旋转后 Q/K 的中间张量。
-# 若任一依赖不可用（fused_rope 或 flash_attn），自动回退到分步调用。
-# Ref: Su et al., arXiv:2104.09864; Dao, arXiv:2307.08691（手写实现）。
-try:
-    from ..ops.fused_attn_rope import rope_then_flash_attn as _rope_then_flash_attn
-    _USE_ROPE_FLASH_PIPELINE = True
-except ImportError:
-    _rope_then_flash_attn = None
-    _USE_ROPE_FLASH_PIPELINE = False
-
-# Fused CE + z-loss Triton kernel（可选，仅用于状态汇报）：
-# 实际调用点在 igpt.py 的 forward 末段，将 softmax + cross-entropy + z-loss
-# 合并为单次 kernel launch，避免实例化 (B·T, V) logits/prob 矩阵。
-# 若 Triton 不可用，igpt.py 自动回退到 F.cross_entropy + logsumexp。
-# Ref: Liger-Kernel arXiv:2410.10989（手写实现）。
-try:
-    from ..ops.fused_ce_zloss import fused_cross_entropy_zloss as _fused_ce_zloss_status  # noqa: F401
-    _USE_FUSED_CE_ZLOSS = True
-except ImportError:
-    _fused_ce_zloss_status = None
-    _USE_FUSED_CE_ZLOSS = False
+# Keep backend switches independent so tests can force each PyTorch fallback.
+_USE_FUSED_RMSNORM = _fused_rms_norm is not None
+_USE_FUSED_SWIGLU = _fused_swiglu is not None
+_USE_TRITON_ATTN = _triton_attention is not None
+_USE_FUSED_ROPE = _fused_rope is not None
+_USE_FUSED_ADD_RMSNORM = _fused_add_rms_norm is not None
+_USE_ROPE_FLASH_PIPELINE = _rope_then_flash_attn is not None
 
 
 def get_fused_kernel_status() -> dict:
@@ -112,7 +35,7 @@ def get_fused_kernel_status() -> dict:
         "fused_rope": _USE_FUSED_ROPE,
         "fused_add_rms_norm": _USE_FUSED_ADD_RMSNORM,
         "rope_then_flash_attn": _USE_ROPE_FLASH_PIPELINE,
-        "fused_ce_zloss": _USE_FUSED_CE_ZLOSS,
+        "fused_ce_zloss": fused_cross_entropy_zloss is not None,
     }
 
 class RotaryEmbedding(nn.Module):
@@ -355,35 +278,19 @@ class MultiHeadAttentionBlock(nn.Module):
     # 两-kernel pipeline：out-of-place RoPE 后接手写 Flash Attention。
     triton_shape_ok = is_causal or seq_len % _TRITON_ATTN_ALIGNMENT == 0
     if _USE_ROPE_FLASH_PIPELINE and query.is_cuda and triton_shape_ok:
-        softmax_scale = 1.0 / math.sqrt(self.d_k)
         attn_output = _rope_then_flash_attn(
             query, key, value, cos, sin,
-            causal=is_causal, softmax_scale=softmax_scale,
-        )
-        attn_output = attn_output.transpose(1, 2).contiguous().view(batch_size, seq_len, self.d_model)
-        attn_output = self.dropout(attn_output)
-        return self.w_o(attn_output)
-
-    if _USE_FUSED_ROPE and query.is_cuda:
-        query, key = _fused_rope(query, key, cos, sin)
-    else:
-        query, key = apply_rotary_emb(query, key, cos, sin)
-
-    # 选择注意力后端:
-    # 1. Triton 手写 Flash Attention（CUDA + triton 可用时）
-    # 2. F.scaled_dot_product_attention（PyTorch 内置后端）
-    if _USE_TRITON_ATTN and query.is_cuda and triton_shape_ok:
-        softmax_scale = 1.0 / math.sqrt(self.d_k)
-        attn_output = _triton_attention(
-            query, key, value, is_causal, softmax_scale,
+            causal=is_causal, softmax_scale=1.0 / math.sqrt(self.d_k),
         )
     else:
-        attn_output = F.scaled_dot_product_attention(
-            query, key, value,
-            attn_mask=None,
-            dropout_p=0.0,
-            is_causal=is_causal
-        )
+        rotate = _fused_rope if _USE_FUSED_ROPE and query.is_cuda else apply_rotary_emb
+        query, key = rotate(query, key, cos, sin)
+        if _USE_TRITON_ATTN and query.is_cuda and triton_shape_ok:
+            attn_output = _triton_attention(
+                query, key, value, is_causal, 1.0 / math.sqrt(self.d_k),
+            )
+        else:
+            attn_output = F.scaled_dot_product_attention(query, key, value, is_causal=is_causal)
 
     attn_output = attn_output.transpose(1, 2).contiguous().view(batch_size, seq_len, self.d_model)
     attn_output = self.dropout(attn_output)

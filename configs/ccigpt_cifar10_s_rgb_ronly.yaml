@@ -2,12 +2,10 @@ exp_name: "ccigpt_cifar10_s_rgb_ronly"
 
 # CC-iGPT RGB-bit-exact + sub-pixel AR + R-only coarse（灰度先验）
 #
-# v1 历史实验配置（diagnostic protocol，已被 v2 架构替代）— best+TTA 2.9035 bpd（100ep；旧 ±0.0854 统计口径已作废）。
-# v2 的 ensemble+TTA 2.8296 同样是历史实验结果（diagnostic protocol）；正式 v2
-# single-checkpoint/no-TTA teacher-forced 结果为 2.8328 bpd。
+# v1 训练配置；正式报告使用 v2 的 single-checkpoint/no-TTA teacher-forced 协议。
 #
 # 设计动机：
-#   coarse 只压 R 单通道 8×8（64 tokens，占联合 token 数约 2%；历史 bpd 占比约 4.6%），
+#   coarse 只压 R 单通道 8×8（64 tokens，占联合 token 数约 2%），
 #   coarse 不再背"3 通道相关"重担，容量解放给"R 通道空间结构"。fine 通过
 #   sub-pixel AR 自学 G/B 相对 R 的偏色修正。
 #
@@ -17,7 +15,6 @@ exp_name: "ccigpt_cifar10_s_rgb_ronly"
 #
 # v1 训练配置：100ep + hflip + RandomCrop(reflect) + dropout 0.1 +
 # DropPath 0→0.1 + EMA(decay=0.9995) + SWA(last 10ep)。
-# v1 实测：单 forward bpd 2.9038；+TTA hflip → 2.9035（历史实验，diagnostic protocol）。
 
 model:
   type: ccigpt

@@ -3,28 +3,17 @@ import torch.nn as nn
 import torch.nn.functional as F
 import math
 
-from .layers import GPTBlock, RMSNorm
+from .layers import GPTBlock
+from ..ops import fused_cross_entropy_zloss
 from ..rate import single_stream_bpd
-
-# Fused CE + z-loss Triton kernel（可选）：
-# 将 softmax、cross-entropy、z-loss 合并为一次 kernel launch，
-# 避免 O(V) 的中间 softmax 矩阵存储。
-# 若 Triton 不可用，自动回退到 PyTorch F.cross_entropy + logsumexp。
-# Ref: Liger-Kernel arXiv:2410.10989 的 fused CE pattern（手写实现）。
-try:
-    from ..ops.fused_ce_zloss import fused_cross_entropy_zloss as _fused_ce_zloss
-    _USE_FUSED_CE = True
-except ImportError:
-    _fused_ce_zloss = None
-    _USE_FUSED_CE = False
 
 
 def _categorical_ce_zloss(logits, target_tokens, z_loss_weight: float):
   """Shared 256-way CE/z-loss implementation for causal and masked paths."""
   z_w = float(z_loss_weight)
   vocab_size = logits.shape[-1]
-  if _USE_FUSED_CE and logits.is_cuda and z_w > 0:
-    ce_loss, z_loss = _fused_ce_zloss(
+  if fused_cross_entropy_zloss is not None and logits.is_cuda and z_w > 0:
+    ce_loss, z_loss = fused_cross_entropy_zloss(
       logits.reshape(-1, vocab_size),
       target_tokens.reshape(-1),
       z_loss_weight=z_w,

@@ -10,13 +10,9 @@ DDP checkpoint / grad_accum / config validation 回归测试。
 运行：
     pytest tests/test_fixes.py -v
 """
-import os
-import sys
-import math
+from pathlib import Path
 import csv
 import random
-import yaml
-import tempfile
 from types import SimpleNamespace
 import numpy as np
 import torch
@@ -24,27 +20,21 @@ import torch.nn as nn
 import pytest
 from torch.utils.data import DataLoader, TensorDataset
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
-
-from mdlic.models.igpt import IGPT
+from mdlic.model_factory import build_model_from_config, load_inference_model
+from mdlic.utils import load_config, strip_module_prefix
 
 
 # ──────────────────────────────────────────────────────────────
 # 公共 fixture：构造一个最小规格的 IGPT，便于快速跑测试
 # ──────────────────────────────────────────────────────────────
-def _build_tiny_igpt(device='cpu'):
-    """N=2、d_model=64 的 mini iGPT，CPU 上几十 ms 跑完。"""
-    return IGPT(
-        image_size=8,         # 8×8 图像，序列长度 = 8*8*3 = 192
-        in_channels=3,
-        vocab_size=256,
-        d_model=64,
-        N=2,
-        h=4,
-        d_ff=128,
-        dropout=0.0,
-        activation_checkpointing=False,
-    ).to(device)
+TINY_IGPT = dict(
+    image_size=8, in_channels=3, vocab_size=256, d_model=64, N=2, h=4,
+    d_ff=128, dropout=0.0, activation_checkpointing=False,
+)
+
+
+def _build_tiny_igpt(device="cpu"):
+    return build_model_from_config(TINY_IGPT, device)
 
 
 # ──────────────────────────────────────────────────────────────
@@ -73,54 +63,20 @@ def test_ddp_state_dict_has_module_prefix():
     assert {k[len('module.'):] for k in wrapped_keys} == raw_keys
 
 
-def test_raw_model_save_loads_into_bare_model():
-    """
-    模拟修复后的保存路径：用 raw_model.state_dict() 保存，
-    然后由单卡评测脚本（裸 IGPT）加载，应该零 mismatch。
-    """
-    raw = _build_tiny_igpt()
-    wrapped = _FakeDDP(raw)
-    distributed = True
-    raw_model = wrapped.module if distributed else wrapped
-
-    with tempfile.NamedTemporaryFile(suffix='.pth', delete=False) as f:
-        torch.save(raw_model.state_dict(), f.name)
-        path = f.name
-
-    try:
-        fresh = _build_tiny_igpt()
-        sd = torch.load(path, map_location='cpu', weights_only=False)
-        # strict=True：所有 key 必须严格对应
-        missing, unexpected = fresh.load_state_dict(sd, strict=True)
-        assert missing == [] and unexpected == []
-    finally:
-        os.unlink(path)
-
-
 def test_strip_module_prefix_handles_legacy_checkpoint():
-    """
-    旧版本可能保存了带 module. 前缀的 checkpoint，
-    _strip_module_prefix 应能透明地把它转成裸 state_dict。
-    """
-    def _strip_module_prefix(sd):
-        if any(k.startswith('module.') for k in sd.keys()):
-            return {(k[len('module.'):] if k.startswith('module.') else k): v
-                    for k, v in sd.items()}
-        return sd
-
+    """历史 DDP checkpoint 应能严格加载到单卡模型。"""
     raw = _build_tiny_igpt()
     wrapped = _FakeDDP(raw)
     legacy_sd = wrapped.state_dict()  # 带 module. 前缀
 
     fresh = _build_tiny_igpt()
-    cleaned = _strip_module_prefix(legacy_sd)
+    cleaned = strip_module_prefix(legacy_sd)
     missing, unexpected = fresh.load_state_dict(cleaned, strict=True)
     assert missing == [] and unexpected == []
 
     # 已经干净的 state_dict 应原样返回
     clean_sd = raw.state_dict()
-    assert _strip_module_prefix(clean_sd) is clean_sd or \
-           set(_strip_module_prefix(clean_sd).keys()) == set(clean_sd.keys())
+    assert strip_module_prefix(clean_sd) is clean_sd
 
 
 # ──────────────────────────────────────────────────────────────
@@ -140,14 +96,14 @@ def test_forward_yields_logits():
 
 def test_per_image_bpd_matches_batch_igpt():
     """per-image bpd 均值应与含首 token 的 IGPT scalar bpd 同口径。"""
-    from scripts.evaluate import _per_image_bpd
+    from mdlic.eval_metrics import per_image_bpd
 
     model = _build_tiny_igpt()
     model.eval()
     x = torch.rand(3, 3, 8, 8)
     with torch.no_grad():
         out = model(x)
-        per_image = _per_image_bpd(model, x, out)
+        per_image = per_image_bpd(model, x, out)
     assert torch.allclose(per_image.mean(), out["bpd"], atol=1e-6, rtol=1e-6)
 
 
@@ -214,67 +170,20 @@ def test_ensemble_per_image_stats_are_batch_size_invariant():
 # ──────────────────────────────────────────────────────────────
 # Fix #3: grad_accum 末尾 flush
 # ──────────────────────────────────────────────────────────────
-def test_grad_accum_epoch_end_flushes_residual():
-    """
-    len(loader)=10, grad_accum_steps=4 → 余数 2。
-    若仅当 (i+1)%accum==0 时 step，最后两步的梯度会被下一 epoch zero_grad 清掉。
-    修复后的条件 `(i+1)%accum==0 OR (i+1)==steps` 应让最后一步也触发 step。
-    """
-    steps = 10
-    grad_accum_steps = 4
-    sync_steps = []
-    for i in range(steps):
-        is_last_step = (i + 1) == steps
-        if (i + 1) % grad_accum_steps == 0 or is_last_step:
-            sync_steps.append(i + 1)
+@pytest.mark.parametrize(
+    "steps, expected_sync, denominators",
+    [
+        (10, [4, 8, 10], [4] * 8 + [2] * 2),
+        (12, [4, 8, 12], [4] * 12),
+        (3, [3], [3] * 3),
+        (1, [1], [1]),
+    ],
+)
+def test_grad_accum_windows(steps, expected_sync, denominators):
+    from scripts.train import _grad_accum_window_size, _is_sync_step
 
-    # 期望：第 4、8 步是常规累积窗口，第 10 步是 epoch 末尾强制 flush
-    assert sync_steps == [4, 8, 10]
-
-
-def test_grad_accum_no_sync_releases_at_last_step():
-    """no_sync 在 epoch 最后一步必须放开，让 AllReduce 同步残余梯度。"""
-    steps, grad_accum_steps = 10, 4
-    no_sync_steps = []
-    for i in range(steps):
-        is_last_step = (i + 1) == steps
-        is_accumulating = ((i + 1) % grad_accum_steps != 0) and (not is_last_step)
-        if is_accumulating:
-            no_sync_steps.append(i + 1)
-
-    # 第 1,2,3,5,6,7,9 步处于 no_sync；第 4,8,10 步同步
-    assert no_sync_steps == [1, 2, 3, 5, 6, 7, 9]
-
-
-def test_grad_accum_residual_window_uses_residual_denominator():
-    """残余窗口里的每个 micro-batch 都应除以余数，而不是固定 accum 长度。"""
-    from scripts.train import _grad_accum_window_size
-
-    steps, grad_accum_steps = 10, 4
-    denominators = [
-        _grad_accum_window_size(i, steps, grad_accum_steps)
-        for i in range(steps)
-    ]
-    assert denominators == [4, 4, 4, 4, 4, 4, 4, 4, 2, 2]
-
-
-def test_grad_accum_divisible_case_unchanged():
-    """整除情况下行为应与修复前完全一致（向后兼容）。"""
-    steps, grad_accum_steps = 12, 4
-    from scripts.train import _grad_accum_window_size
-
-    denominators = [
-        _grad_accum_window_size(i, steps, grad_accum_steps)
-        for i in range(steps)
-    ]
-    assert denominators == [4] * 12
-
-    sync_steps = []
-    for i in range(steps):
-        is_last_step = (i + 1) == steps
-        if (i + 1) % grad_accum_steps == 0 or is_last_step:
-            sync_steps.append(i + 1)
-    assert sync_steps == [4, 8, 12]
+    assert [i + 1 for i in range(steps) if _is_sync_step(i, steps, 4)] == expected_sync
+    assert [_grad_accum_window_size(i, steps, 4) for i in range(steps)] == denominators
 
 
 def test_train_epoch_metrics_are_sample_weighted_for_short_last_batch():
@@ -548,53 +457,35 @@ def test_checkpoint_meta_records_initialization_semantics():
 # ──────────────────────────────────────────────────────────────
 # Fix #4: configs 目录所有 yaml 都能加载且过 _validate_config
 # ──────────────────────────────────────────────────────────────
-import glob
-
-CONFIG_DIR = os.path.join(os.path.dirname(__file__), '..', 'configs')
-ALL_CONFIGS = sorted(os.path.basename(p) for p in glob.glob(os.path.join(CONFIG_DIR, '*.yaml')))
+CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
 
 
-@pytest.mark.parametrize("name", ALL_CONFIGS)
-def test_config_validates(name):
-    """每个 yaml 必填字段齐全且通过 _validate_config，新增 yaml 自动覆盖。"""
+@pytest.mark.parametrize("path", sorted(CONFIG_DIR.glob("*.yaml")), ids=lambda p: p.name)
+def test_config_validates(path):
     from scripts.train import _validate_config
-    path = os.path.join(CONFIG_DIR, name)
-    with open(path) as f:
-        cfg = yaml.safe_load(f)
-    for key in ['exp_name', 'model', 'data', 'train', 'eval', 'checkpoint']:
-        assert key in cfg, f"{name} 缺少字段 {key}"
+
+    cfg = load_config(path)
     _validate_config(cfg)
 
 
 # ──────────────────────────────────────────────────────────────
 # 端到端 smoke：保存→加载→forward 输出一致
 # ──────────────────────────────────────────────────────────────
-def test_end_to_end_save_load_consistency():
-    """
-    完整链路验证：DDP wrapped 模型保存 → 单卡裸模型加载 → forward 输出 bit-exact 一致。
-    这是实际评测脚本会走的路径，能暴露任何 key/shape/dtype 不一致。
-    """
+@pytest.mark.parametrize("full_checkpoint", [False, True])
+def test_end_to_end_save_load_consistency(tmp_path, full_checkpoint):
+    """Both raw weights and legacy wrapped checkpoints must preserve logits."""
     torch.manual_seed(42)
-    raw = _build_tiny_igpt()
-    wrapped = _FakeDDP(raw)
-    raw_model = wrapped.module
-
+    raw = _build_tiny_igpt().eval()
+    checkpoint = raw.state_dict()
+    if full_checkpoint:
+        state = {f"module._orig_mod.{k}": v for k, v in checkpoint.items()}
+        state["module._orig_mod.rope.inv_freq"] = torch.ones(1)
+        checkpoint = {"model_state_dict": state, "epoch": 17}
+    path = tmp_path / "model.pth"
+    torch.save(checkpoint, path)
+    loaded, epoch = load_inference_model(TINY_IGPT, path, "cpu", weights_only=not full_checkpoint)
+    assert epoch == (17 if full_checkpoint else "?")
+    assert not loaded.training
     x = torch.rand(2, 3, 8, 8)
-    raw_model.eval()
     with torch.no_grad():
-        ref = raw_model(x)["logits"]
-
-    with tempfile.NamedTemporaryFile(suffix='.pth', delete=False) as f:
-        torch.save(raw_model.state_dict(), f.name)
-        path = f.name
-
-    try:
-        fresh = _build_tiny_igpt()
-        fresh.load_state_dict(torch.load(path, map_location='cpu',
-                                          weights_only=False))
-        fresh.eval()
-        with torch.no_grad():
-            got = fresh(x)["logits"]
-        assert torch.equal(ref, got), "保存→加载后 forward 输出不一致"
-    finally:
-        os.unlink(path)
+        assert torch.equal(raw(x)["logits"], loaded(x)["logits"])

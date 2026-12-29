@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+import torch
+
+from .utils import clean_state_dict
 from .models.cc_igpt import CCIGPT
 from .models.igpt import IGPT
 
@@ -62,3 +65,16 @@ def build_model_from_config(model_config: Mapping[str, object], device):
     raise ValueError(
         f"unsupported AR model type {model_type!r}; expected 'igpt' or 'ccigpt'"
     )
+
+
+def load_inference_model(model_config, checkpoint, device, *, weights_only=True):
+    """Load a raw state dict or a trusted training checkpoint, returning model and epoch.
+
+    Stage weights on CPU to avoid a second copy of the checkpoint on the GPU.
+    Only local CLI callers opt into unpickling complete training state.
+    """
+    model = build_model_from_config(model_config, device)
+    saved = torch.load(checkpoint, map_location="cpu", weights_only=weights_only)
+    state = saved.get("model_state_dict", saved)
+    model.load_state_dict(clean_state_dict(state), strict=True)
+    return model.eval(), saved.get("epoch", "?")

@@ -29,11 +29,16 @@ def sha256_file(path: str | os.PathLike[str]) -> str:
     return digest.hexdigest()
 
 
-def canonical_sha256(value) -> str:
-    encoded = json.dumps(
+def canonical_json_bytes(value, *, allow_nan=False) -> bytes:
+    """Stable ASCII JSON for codec identities and provenance records."""
+    return json.dumps(
         value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+        allow_nan=allow_nan,
+    ).encode("ascii")
+
+
+def canonical_sha256(value) -> str:
+    return hashlib.sha256(canonical_json_bytes(value, allow_nan=True)).hexdigest()
 
 
 def file_record(path: str | os.PathLike[str]) -> dict:
@@ -144,7 +149,7 @@ def git_metadata(
     }
 
 
-def _package_version(distribution: str) -> str | None:
+def package_version(distribution: str) -> str | None:
     try:
         return version(distribution)
     except PackageNotFoundError:
@@ -198,11 +203,11 @@ def runtime_metadata(device=None) -> dict:
         "python": platform.python_version(),
         "platform": platform.platform(),
         "packages": {
-            "numpy": _package_version("numpy"),
-            "pillow": _package_version("Pillow"),
+            "numpy": package_version("numpy"),
+            "pillow": package_version("Pillow"),
             "torch": torch.__version__,
-            "torchvision": _package_version("torchvision"),
-            "triton": _package_version("triton"),
+            "torchvision": package_version("torchvision"),
+            "triton": package_version("triton"),
         },
         "cuda_runtime": torch.version.cuda,
         "cuda_driver": _nvidia_driver_version() if torch.cuda.is_available() else None,

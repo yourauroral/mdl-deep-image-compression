@@ -11,8 +11,6 @@
   "protocol": "formal single-checkpoint/no-TTA teacher-forced evaluator",
   "sample_count": 49999,
   "bootstrap_ci95": [3.4734, 3.4898],
-  "historical_reported_bpd": 3.4800,
-  "historical_reported_std": 0.1161,
   "ctx_alpha": 0.1981,
-  "note": "正式 teacher-forced 分解来自 schema v5 manifest；3.4800 与旧 0.1161 仅保留为历史 ensemble+TTA diagnostic 记录，sequential roundtrip 未执行。"
+  "note": "正式 teacher-forced 分解来自 schema v5 manifest；独立 sample 0 已完成 pixel-exact sequential roundtrip，但全量逐 token codec 未运行。"
 }

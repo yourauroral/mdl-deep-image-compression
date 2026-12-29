@@ -13,7 +13,7 @@
 1. 模型无 KV-cache（IGPT._embed_inputs 固定 seq_len-1）。decode 每步跑一次
    **完整 forward**：缓冲区 = 已解 token 前缀 + 0 填充后缀。causal mask 保证
    位置 m-1 的 logits 只依赖 token[0..m-1]，0 后缀不泄漏。
-2. encode 与 decode 用**完全相同**的逐步函数 `_logits_from_tokens`，避免依赖
+2. encode 与 decode 用**完全相同**的逐步函数 `logits_from_tokens`，避免依赖
    teacher-forced forward 与逐步 forward 恰好得到同一量化 CDF。
 3. 全程 fp32 + autocast 关闭 + eval + no_grad，并把 checkpoint/config/CDF/runtime
    绑定进容器 identity。本脚本的 roundtrip 验证当前模型与数值环境，不宣称跨平台确定性。
@@ -34,35 +34,34 @@ import math
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
+import torch
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from mdlic.codec.arithmetic import (
     ArithmeticEncoder, ArithmeticDecoder, build_cumfreq,
 )
 from mdlic.codec.container import (
-    build_container_bytes as _build_container_bytes,
+    build_container_bytes,
     in_memory_model_identity,
-    make_codec_identity,
-    parse_container_meta as _parse_container_meta,
-    read_container as _read_container,
-    read_container_bytes as _read_container_bytes,
-    runtime_fingerprint,
-    sha256_file,
+    parse_container_meta,
+    read_container,
     sha256_rgb_bytes,
     validate_decoded_rgb,
-    write_container as _write_container,
+    write_container_bytes,
 )
 from mdlic.codec.sequential import (
-    decode_sequence as _decode_sequence,
-    detokenize as _detokenize,
-    encode_sequence as _encode_sequence,
+    decode_sequence,
+    detokenize,
+    encode_sequence,
+    load_codec_model,
 )
 from mdlic.codec.verification import (
     build_roundtrip_manifest,
     write_roundtrip_manifest,
 )
 from mdlic.provenance import file_record, git_metadata, runtime_metadata
+from mdlic.utils import load_config
 
 
 def _inspect_container(path):
@@ -73,7 +72,7 @@ def _inspect_container(path):
     """
     with open(path, "rb") as fh:
         blob = fh.read()
-    m = _parse_container_meta(blob)
+    m = parse_container_meta(blob)
 
     print(f"== MDLC 容器: {path} ==")
     print(f"  文件大小      : {m['total_bytes']} byte")
@@ -144,30 +143,6 @@ def _self_test():
     return ok
 
 
-# ---- 以下函数仅在真实验证时才 import torch（self_test 不需要 GPU） ----
-
-def _build_model(config, checkpoint, device):
-    import torch
-    from mdlic.model_factory import build_model_from_config
-    from mdlic.utils import clean_state_dict
-
-    mcfg = config["model"]
-    model_type = mcfg.get("type", "igpt")
-    model = build_model_from_config(mcfg, device)
-
-    ckpt = torch.load(checkpoint, map_location=device, weights_only=False)
-    sd = ckpt.get("model_state_dict", ckpt)
-    model.load_state_dict(clean_state_dict(sd))
-    model.eval()
-    model._codec_identity = make_codec_identity(
-        model_type=model_type,
-        model_config=mcfg,
-        checkpoint_sha256=sha256_file(checkpoint),
-        runtime=runtime_fingerprint(device),
-    )
-    return model, model_type
-
-
 def _model_codec_identity(model, model_type, device):
     identity = getattr(model, "_codec_identity", None)
     if identity is None:
@@ -181,6 +156,16 @@ def _chw_uint8_bytes(tensor):
     return tensor.permute(1, 2, 0).contiguous().cpu().numpy().tobytes()
 
 
+def _roundtrip_stream(model, image, ctx, device, tag, log_every):
+    tokens = model._tokenize(image)
+    bits, ideal, cdf = encode_sequence(model, tokens, ctx, device, tag, log_every)
+    decoded = decode_sequence(model, bits, tokens.shape[1], ctx, device, tag, log_every)
+    if not torch.equal(decoded, tokens):
+        raise RuntimeError(f"{tag} token 解码不一致")
+    return decoded, bits, ideal, cdf
+
+
+@torch.no_grad()
 def _verify_image(model, model_type, x, device, log_every, dump_path=None):
     """对单张图 (1,C,H,W) float[0,1] 做 encode→decode→断言 bit-identical。
 
@@ -188,106 +173,56 @@ def _verify_image(model, model_type, x, device, log_every, dump_path=None):
     证据链 图像→bits→文件→bits→图像 全程闭合（读回的 bits 即上面已证可解码的同一串，
     故无需再跑一次昂贵 forward）。
     """
-    import torch
 
     x = x.to(device).clamp(0, 1).float()
-    C = model.in_channels       # CCIGPT 与 IGPT 都暴露 in_channels / image_size
-    H = model.image_size
-
+    H, C = model.image_size, model.in_channels
+    dual = model_type == "ccigpt"
+    fine = model.fine if dual else model
+    N_f = fine.seq_len
+    c_bits, c_ideal, c_cdf, coarse_ctx = [], 0.0, 0.0, None
     with torch.amp.autocast(device_type=device.type, enabled=False):
-        if model_type == "ccigpt":
-            # ---- coarse 路径（R-only，独立 bitstream）----
-            x_c = model._coarse_input(x)                          # bit-exact coarse 源头（单点推导）
-            coarse_tokens = model.coarse._tokenize(x_c)           # (1, N_c)
-            c_bits, c_ideal, c_cdf_ideal = _encode_sequence(
-                model.coarse, coarse_tokens, None, device, "coarse", log_every)
-            coarse_dec = _decode_sequence(
-                model.coarse, c_bits, coarse_tokens.shape[1], None, device,
-                "coarse", log_every)
-            if not torch.equal(coarse_dec, coarse_tokens):
-                raise RuntimeError("coarse token 解码不一致")
-
-            # ---- 从解出的 coarse token 重建 fine 条件 ctx（decoder 视角）----
+        if dual:
+            coarse_dec, c_bits, c_ideal, c_cdf = _roundtrip_stream(
+                model.coarse, model._coarse_input(x), None, device, "coarse", log_every,
+            )
+            # Only the decoded coarse stream is available to the decoder.
             coarse_ctx = model.ctx_alpha * model._compute_coarse_ctx(coarse_dec)
+        decoded, f_bits, f_ideal, f_cdf = _roundtrip_stream(
+            fine, x, coarse_ctx, device, "fine" if dual else "igpt", log_every,
+        )
+        recon = detokenize(decoded, H, C)
+        ref_bpd = float(model(x)["bpd"].item())
 
-            # ---- fine 路径（条件于 coarse_ctx）----
-            fine_tokens = model.fine._tokenize(x)
-            f_bits, f_ideal, f_cdf_ideal = _encode_sequence(
-                model.fine, fine_tokens, coarse_ctx, device, "fine", log_every)
-            fine_dec = _decode_sequence(
-                model.fine, f_bits, fine_tokens.shape[1], coarse_ctx, device,
-                "fine", log_every)
-            if not torch.equal(fine_dec, fine_tokens):
-                raise RuntimeError("fine token 解码不一致")
-
-            recon = _detokenize(fine_dec, H, C)
-            N_f = model.fine.seq_len
-            total_bits = len(c_bits) + len(f_bits)
-            ideal_bits = c_ideal + f_ideal
-            cdf_ideal_bits = c_cdf_ideal + f_cdf_ideal
-            parts = {"coarse_bits": len(c_bits), "fine_bits": len(f_bits)}
-            _dump = (True, c_bits, f_bits)   # 落盘用：(dual, coarse_bits, fine_bits)
-        else:
-            tokens = model._tokenize(x)
-            bits, ideal_bits, cdf_ideal_bits = _encode_sequence(
-                model, tokens, None, device, "igpt", log_every)
-            dec = _decode_sequence(model, bits, tokens.shape[1], None, device,
-                                   "igpt", log_every)
-            if not torch.equal(dec, tokens):
-                raise RuntimeError("token 解码不一致")
-            recon = _detokenize(dec, H, C)
-            N_f = model.seq_len
-            total_bits = len(bits)
-            parts = {}
-            _dump = (False, [], bits)        # 单尺度：无 coarse，fine 位即整串
-
-        # 模型 teacher-forced 参考 bpd（fp32）
-        ref = model(x)
-        ref_bpd = float(ref["bpd"].item())
-
+    total_bits = len(c_bits) + len(f_bits)
+    ideal_bits = c_ideal + f_ideal
+    cdf_ideal_bits = c_cdf + f_cdf
+    parts = {"coarse_bits": len(c_bits), "fine_bits": len(f_bits)} if dual else {}
     orig = (x.clamp(0, 1) * 255).round().to(torch.uint8)[0]
     pixel_exact = bool(torch.equal(recon, orig))
     identity = _model_codec_identity(model, model_type, device)
     source_rgb_sha256 = sha256_rgb_bytes(_chw_uint8_bytes(orig))
 
     # 始终构建容器，以便同时报告 payload、padding 和完整文件三个码率口径。
-    dual, c_bits_d, f_bits_d = _dump
-    blob = _build_container_bytes(
+    blob = build_container_bytes(
         dual,
         H,
         C,
-        c_bits_d,
-        f_bits_d,
+        c_bits,
+        f_bits,
         identity=identity,
         source_rgb_sha256=source_rgb_sha256,
     )
-    meta = _parse_container_meta(blob)
+    meta = parse_container_meta(blob)
     validate_decoded_rgb(_chw_uint8_bytes(recon), meta)
 
     # ---- bitstream 落盘（可选）：写 MDLC .bin，读回断言 bit 一致 ----
     # 读回的 bits 即上面已证可解码的同一串，故文件链路无需再跑 forward。
     dump_info = {}
     if dump_path is not None:
-        file_bytes = _write_container(
-            dump_path,
-            dual,
-            H,
-            C,
-            c_bits_d,
-            f_bits_d,
-            identity=identity,
-            source_rgb_sha256=source_rgb_sha256,
-        )
-        d_dual, d_H, d_C, d_c, d_f = _read_container(
-            dump_path,
-            expected_identity=identity,
-        )
-        file_ok = (d_dual == dual and d_H == H and d_C == C
-                   and d_c == c_bits_d and d_f == f_bits_d)
-        if not file_ok:
+        file_bytes = write_container_bytes(dump_path, blob)
+        if read_container(dump_path, expected_identity=identity) != (dual, H, C, c_bits, f_bits):
             raise RuntimeError("MDLC 文件写入后 bitstream 不一致")
-        dump_info = {"dump_path": dump_path, "file_bytes": file_bytes,
-                     "file_roundtrip_ok": bool(file_ok)}
+        dump_info = {"dump_path": dump_path, "file_bytes": file_bytes, "file_roundtrip_ok": True}
 
     payload_bpd = total_bits / N_f
     ideal_bpd = ideal_bits / N_f
@@ -350,8 +285,6 @@ def main():
     if not args.config or not args.checkpoint:
         ap.error("需要 --config 和 --checkpoint（或用 --self_test）")
 
-    import torch
-    import yaml
     from mdlic.data.evaluation import (
         evaluation_dataset_record,
         load_evaluation_dataset,
@@ -361,10 +294,11 @@ def main():
     print("== 预检：coder self_test ==")
     _self_test()
 
-    with open(args.config) as f:
-        config = yaml.safe_load(f)
+    config = load_config(args.config)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model, model_type = _build_model(config, args.checkpoint, device)
+    model, model_type = load_codec_model(
+        config["model"], args.checkpoint, device, weights_only=False,
+    )
     print(f"== 模型加载完成 (type={model_type}, device={device}) ==")
 
     dataset, dataset_name = load_evaluation_dataset(config)

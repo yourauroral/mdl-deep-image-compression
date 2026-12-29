@@ -11,18 +11,15 @@ Fused RMSNorm Triton Kernel 单元测试 — forward + backward 数值精度验�
 
 import pytest
 import torch
-import sys
-import os
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q"]))
 
 from mdlic.ops.fused_rms_norm import fused_rms_norm
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton kernel requires CUDA")
-
 
 # ── PyTorch 参考实现 ────────────────────────────────────────────
-def rms_norm_ref(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-10):
+def rms_norm_ref(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6):
     """
     PyTorch RMSNorm 参考实现。
     RMSNorm(x) = w * x / sqrt(mean(x²) + eps)  [1]
@@ -72,43 +69,15 @@ class TestFusedRMSNorm:
         tol = TOLERANCES[dtype]
         torch.testing.assert_close(out_fused, out_ref, **tol)
 
-    def test_backward_dx(self, M, N, dtype):
-        """反向梯度 dx allclose"""
+    def test_backward(self, M, N, dtype):
         torch.manual_seed(42)
-        # fused 路径
-        x1 = torch.randn(M, N, device="cuda", dtype=dtype, requires_grad=True)
-        w1 = torch.randn(N, device="cuda", dtype=dtype).abs() + 0.1
-        w1.requires_grad_(True)
-        out1 = fused_rms_norm(x1, w1)
-        loss1 = out1.sum()
-        loss1.backward()
-
-        # 参考路径
-        x2 = x1.data.clone().detach().requires_grad_(True)
-        w2 = w1.data.clone().detach().requires_grad_(True)
-        out2 = rms_norm_ref(x2, w2)
-        loss2 = out2.sum()
-        loss2.backward()
-
-        tol = TOLERANCES[dtype]
-        torch.testing.assert_close(x1.grad, x2.grad, **tol)
-
-    def test_backward_dw(self, M, N, dtype):
-        """反向梯度 dw allclose"""
-        torch.manual_seed(42)
-        x1 = torch.randn(M, N, device="cuda", dtype=dtype, requires_grad=True)
-        w1 = torch.randn(N, device="cuda", dtype=dtype).abs() + 0.1
-        w1 = w1.clone().detach().requires_grad_(True)
-        out1 = fused_rms_norm(x1, w1)
-        out1.sum().backward()
-
-        x2 = x1.data.clone().detach().requires_grad_(True)
-        w2 = w1.data.clone().detach().requires_grad_(True)
-        out2 = rms_norm_ref(x2, w2)
-        out2.sum().backward()
-
-        tol = TOLERANCES[dtype]
-        torch.testing.assert_close(w1.grad, w2.grad, **tol)
+        x = torch.randn(M, N, device="cuda", dtype=dtype, requires_grad=True)
+        weight = (torch.randn(N, device="cuda", dtype=dtype).abs() + 0.1).requires_grad_()
+        inputs = (x, weight)
+        actual = torch.autograd.grad(fused_rms_norm(*inputs).sum(), inputs)
+        expected = torch.autograd.grad(rms_norm_ref(*inputs).sum(), inputs)
+        for got, ref in zip(actual, expected):
+            torch.testing.assert_close(got, ref, **TOLERANCES[dtype])
 
     def test_3d_input(self, M, N, dtype):
         """3D 输入 (B, T, N) — 验证 reshape 逻辑正确"""
@@ -125,33 +94,3 @@ class TestFusedRMSNorm:
 
         tol = TOLERANCES[dtype]
         torch.testing.assert_close(out_fused, out_ref, **tol)
-
-
-if __name__ == "__main__":
-    # 快速验证（不依赖 pytest）
-    print("=== Fused RMSNorm Unit Test ===\n")
-    passed = 0
-    total = 0
-    for M, N in SHAPES:
-        for dtype in DTYPES:
-            total += 1
-            try:
-                x = torch.randn(M, N, device="cuda", dtype=dtype)
-                w = torch.randn(N, device="cuda", dtype=dtype).abs() + 0.1
-                out_fused = fused_rms_norm(x, w)
-                out_ref = rms_norm_ref(x, w)
-                tol = TOLERANCES[dtype]
-                torch.testing.assert_close(out_fused, out_ref, **tol)
-                passed += 1
-            except Exception as e:
-                print(f"  FAIL ({M},{N}) {dtype}: {e}")
-    print(f"\nForward: {passed}/{total} passed")
-
-    # backward 快速验证
-    x = torch.randn(16, 128, device="cuda", requires_grad=True)
-    w = torch.ones(128, device="cuda", requires_grad=True)
-    out = fused_rms_norm(x, w)
-    out.sum().backward()
-    assert x.grad is not None and w.grad is not None
-    print("Backward: PASSED (grad exists and finite)")
-    print("\nAll quick checks passed!")
