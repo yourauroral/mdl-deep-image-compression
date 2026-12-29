@@ -1,6 +1,8 @@
 import sys
 from pathlib import Path
 
+import pytest
+
 from scripts.run_formal_evaluations import (
     ROOT,
     _evaluation_command,
@@ -65,6 +67,25 @@ def test_dry_run_defaults_to_both_datasets(capsys, tmp_path):
     assert "ccigpt_cifar10_s_rgb_ronly_v2.yaml" in output
     assert "ccigpt_imagenet64_v1.yaml" in output
     assert "scripts/verify_lossless.py" not in output
+
+
+def test_dry_run_preserves_explicit_dataset_order(capsys):
+    main(["imagenet64", "cifar10", "--dry_run"])
+
+    first, second = capsys.readouterr().out.splitlines()
+    assert "ccigpt_imagenet64_v1.yaml" in first
+    assert "ccigpt_cifar10_s_rgb_ronly_v2.yaml" in second
+
+
+def test_unknown_dataset_is_rejected_before_running_any_command(capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["cifar10", "imagenet65", "--dry_run"])
+
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "imagenet65" in captured.err
+    assert "imagenet64" in captured.err
 
 
 def test_dry_run_verification_precedes_and_attaches_to_evaluation(capsys, tmp_path):

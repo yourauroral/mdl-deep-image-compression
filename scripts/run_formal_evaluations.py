@@ -84,11 +84,20 @@ def _run(command: list[str], *, dry_run: bool) -> None:
         subprocess.run(command, cwd=ROOT, check=True)
 
 
+def _dataset_name(name: str) -> str:
+    # Python 3.11 checks the empty list against choices for an omitted nargs="*".
+    # A type converter runs only for names supplied on the command line.
+    if name not in RUNS:
+        choices = ", ".join(sorted(RUNS))
+        raise argparse.ArgumentTypeError(f"unknown dataset {name!r} (choose from {choices})")
+    return name
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "datasets", nargs="*", choices=sorted(RUNS),
-        help="要评测的数据集；默认两者都跑",
+        "datasets", nargs="*", type=_dataset_name, metavar="DATASET",
+        help=f"可选数据集为 {', '.join(sorted(RUNS))}，省略时评测全部数据集",
     )
     parser.add_argument("--output_dir", type=Path, default=ROOT / "results/formal")
     parser.add_argument("--nproc_per_node", type=int, default=1)
